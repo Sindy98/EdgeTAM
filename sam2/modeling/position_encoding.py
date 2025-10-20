@@ -189,7 +189,30 @@ def reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor):
     assert freqs_cis.shape == (x.shape[-2], x.shape[-1])
     shape = [d if i >= ndim - 2 else 1 for i, d in enumerate(x.shape)]
     return freqs_cis.view(*shape)
+    
+def get_rotation_matrices(dim, end_x, end_y, theta=10000.0, device=None, dtype=None):
+    
+    powers = torch.linspace(0, 1, 1 + (dim // 4), device=device, dtype=dtype)[:-1]
+    base_angles = torch.pow(theta, -powers)
 
+    end_x, end_y = int(end_x), int(end_y)
+    x_mults = torch.arange(end_x, device=device, dtype=dtype).repeat(end_y)
+    y_mults = torch.arange(end_y, device=device, dtype=dtype).repeat_interleave(end_x)
+    angles_xy = (torch.outer(mults, base_angles) for mults in (x_mults, y_mults))
+    
+    rotmats_list = []
+    for angles in angles_xy:
+        sterm, cterm = torch.sin(-angles), torch.cos(-angles)
+        rotmat = torch.stack(
+            [
+                torch.stack([cterm, -sterm], dim=-1),
+                torch.stack([sterm, cterm], dim=-1),
+            ],
+            dim=-1,
+        )
+        rotmats_list.append(rotmat)
+
+    return torch.cat(rotmats_list, dim=1).unsqueeze(0).unsqueeze(0)
 
 def apply_rotary_enc(
     xq: torch.Tensor,
@@ -197,34 +220,52 @@ def apply_rotary_enc(
     freqs_cis: torch.Tensor,
     repeat_freqs_k: bool = False,
 ):
-    xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
-    xk_ = (
-        torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
-        if xk.shape[-2] != 0
-        else None
-    )
-    freqs_cis = reshape_for_broadcast(freqs_cis, xq_)
-    xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(3)
-    if xk_ is None:
-        # no keys to rotate, due to dropout
+    # Real-valued rotary embedding using explicit cos/sin rotation (no complex dtype)
+    # freqs_cis contains complex numbers encoding cos/sin; extract real components
+    cos = torch.real(freqs_cis)
+    sin = torch.imag(freqs_cis)
+
+    # xq: (B, N_heads, N_tokens, C)
+    # Build broadcastable cos/sin with shape (..., N_tokens, C/2)
+    def rotate(x, cos, sin):
+        C = x.shape[-1]
+        assert C % 2 == 0, "RoPE expects even channel dimension"
+        x_even = x[..., 0::2]
+        x_odd = x[..., 1::2]
+        y_even = x_even * cos - x_odd * sin
+        y_odd = x_even * sin + x_odd * cos
+        y = torch.empty_like(x)
+        y[..., 0::2] = y_even
+        y[..., 1::2] = y_odd
+        return y
+
+    # Prepare cos/sin for queries
+    shape_q = [1] * (xq.ndim - 2) + [cos.shape[0], cos.shape[1]]
+    cos_q = cos.view(*shape_q)
+    sin_q = sin.view(*shape_q)
+    xq_out = rotate(xq.float(), cos_q, sin_q)
+
+    if xk.shape[-2] == 0:
         return xq_out.type_as(xq).to(xq.device), xk
-    # repeat freqs along seq_len dim to match k seq_len
+
+    # Optionally repeat freqs along sequence to match keys
+    shape_k = [1] * (xk.ndim - 2) + [cos.shape[0], cos.shape[1]]
+    cos_k = cos.view(*shape_k)
+    sin_k = sin.view(*shape_k)
     if repeat_freqs_k:
-        r = xk_.shape[-2] // xq_.shape[-2]
-        if freqs_cis.is_cuda:
-            freqs_cis = freqs_cis.repeat(*([1] * (freqs_cis.ndim - 2)), r, 1)
-        else:
-            # torch.repeat on complex numbers may not be supported on non-CUDA devices
-            # (freqs_cis has 4 dims and we repeat on dim 2) so we use expand + flatten
-            freqs_cis = freqs_cis.unsqueeze(2).expand(-1, -1, r, -1, -1).flatten(2, 3)
-    xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(3)
+        r = xk.shape[-2] // xq.shape[-2]
+        if r > 1:
+            cos_k = cos_k.repeat(*([1] * (cos_k.ndim - 2)), r, 1)
+            sin_k = sin_k.repeat(*([1] * (sin_k.ndim - 2)), r, 1)
+
+    xk_out = rotate(xk.float(), cos_k, sin_k)
     return xq_out.type_as(xq).to(xq.device), xk_out.type_as(xk).to(xk.device)
 
 
 def apply_rotary_enc_v2(
     x: torch.Tensor,
     freqs_cis: torch.Tensor,
-    repeat_freqs: int,
+    repeat_freqs: int = 1,
 ):
     # no keys to rotate, due to dropout
     if repeat_freqs == 0:
@@ -243,26 +284,30 @@ def apply_rotary_enc_v2(
         x_rope = x[..., no_rope_tokens:, :].reshape(B, N_heads, -1, C_per_head)
         x_no_rope = x[..., :no_rope_tokens, :].reshape(B, N_heads, -1, C_per_head)
 
-    x_rope = torch.view_as_complex(x_rope.float().reshape(*x_rope.shape[:-1], -1, 2))
+    cos = torch.real(freqs_cis)
+    sin = torch.imag(freqs_cis)
+
+    # Build broadcastable cos/sin for x_rope
+    shape = [1] * (x_rope.ndim - 2) + [cos.shape[0], cos.shape[1]]
+    cos_b = cos.view(*shape)
+    sin_b = sin.view(*shape)
     if repeat_freqs > 1:
-        x_one_frame = x_rope[..., : x_rope.shape[-2] // repeat_freqs, :]
-        freqs_cis = reshape_for_broadcast(freqs_cis, x_one_frame)
-    else:
-        freqs_cis = reshape_for_broadcast(freqs_cis, x_rope)
-    # repeat freqs along seq_len dim to match k seq_len
-    if repeat_freqs > 1:
-        if freqs_cis.is_cuda:
-            freqs_cis = freqs_cis.repeat(*([1] * (freqs_cis.ndim - 2)), repeat_freqs, 1)
-        else:
-            # torch.repeat on complex numbers may not be supported on non-CUDA devices
-            # (freqs_cis has 4 dims and we repeat on dim 2) so we use expand + flatten
-            freqs_cis = (
-                freqs_cis.unsqueeze(2)
-                .expand(-1, -1, repeat_freqs, -1, -1)
-                .flatten(2, 3)
-            )
-    x_out = torch.view_as_real(x_rope * freqs_cis).flatten(3)
-    x_out = x_out.type_as(x).to(x.device)
+        cos_b = cos_b.repeat(*([1] * (cos_b.ndim - 2)), repeat_freqs, 1)
+        sin_b = sin_b.repeat(*([1] * (sin_b.ndim - 2)), repeat_freqs, 1)
+
+    def rotate(x, cos, sin):
+        C = x.shape[-1]
+        assert C % 2 == 0, "RoPE expects even channel dimension"
+        x_even = x[..., 0::2]
+        x_odd = x[..., 1::2]
+        y_even = x_even * cos - x_odd * sin
+        y_odd = x_even * sin + x_odd * cos
+        y = torch.empty_like(x)
+        y[..., 0::2] = y_even
+        y[..., 1::2] = y_odd
+        return y
+
+    x_out = rotate(x_rope.float(), cos_b, sin_b).type_as(x).to(x.device)
 
     if x_no_rope is not None:
         x_out = x_out.view(B, N_heads, repeat_freqs, -1, C_per_head)

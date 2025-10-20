@@ -134,18 +134,6 @@ class MemoryAttention(nn.Module):
         num_obj_ptr_tokens: int = 0,  # number of object pointer *tokens*
         num_spatial_mem: int = -1,  # number of spatial memory embeddings
     ):
-        if isinstance(curr, list):
-            assert isinstance(curr_pos, list)
-            assert len(curr) == len(curr_pos) == 1
-            curr, curr_pos = (
-                curr[0],
-                curr_pos[0],
-            )
-
-        assert (
-            curr.shape[1] == memory.shape[1]
-        ), "Batch size must be the same for curr and memory"
-
         output = curr
         if self.pos_enc_at_input and curr_pos is not None:
             output = output + 0.1 * curr_pos
@@ -180,3 +168,72 @@ class MemoryAttention(nn.Module):
             curr_pos = curr_pos.transpose(0, 1)
 
         return normed_output
+
+
+# ONNX Runtime wrapper for MemoryAttention
+class MemoryAttentionONNX(nn.Module):
+    def __init__(self, onnx_path: str, d_model: int, batch_first: bool = True, pos_enc_at_input: bool = False, providers=None):
+        super().__init__()
+        self.onnx_path = onnx_path
+        self.d_model = d_model
+        self.batch_first = batch_first
+        self.pos_enc_at_input = pos_enc_at_input
+        try:
+            import onnxruntime as ort  # type: ignore
+        except Exception as e:
+            raise RuntimeError("onnxruntime is required to use MemoryAttentionONNX") from e
+        if providers is None:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        self._ort_sess = ort.InferenceSession(self.onnx_path, providers=providers)
+
+    def forward(
+        self,
+        curr: torch.Tensor,
+        memory: torch.Tensor,
+        curr_pos: Optional[Tensor] = None,
+        memory_pos: Optional[Tensor] = None,
+        num_obj_ptr_tokens: int = 0,
+        num_spatial_mem: int = -1,
+    ) -> torch.Tensor:
+        # The exported ONNX graph expects seq-first tensors: (S, B, C)
+        device = curr.device
+        dtype = curr.dtype
+        if curr_pos is None:
+            curr_pos = torch.zeros_like(curr)
+        if memory_pos is None:
+            memory_pos = torch.zeros_like(memory)
+
+        inputs = {
+            "curr": curr.detach().to("cpu").float().numpy(),
+            "memory": memory.detach().to("cpu").float().numpy(),
+            "curr_pos": curr_pos.detach().to("cpu").float().numpy(),
+            "memory_pos": memory_pos.detach().to("cpu").float().numpy(),
+        }
+        (out_np,) = self._ort_sess.run(["normed_output"], inputs)
+        out = torch.from_numpy(out_np).to(device=device, dtype=dtype)
+        return out
+
+
+def replace_memory_attention_with_onnx(model: nn.Module, onnx_path: str, providers=None):
+    """Replace model.memory_attention with ONNX-backed module.
+
+    Example:
+        model = build_sam2_video_predictor(...)
+        replace_memory_attention_with_onnx(model, "onnx_models/memory_attention.onnx")
+    """
+    if not hasattr(model, "memory_attention"):
+        raise AttributeError("Model has no attribute 'memory_attention'")
+    orig = model.memory_attention
+    d_model = getattr(orig, "d_model", None)
+    batch_first = getattr(orig, "batch_first", True)
+    pos_enc_at_input = getattr(orig, "pos_enc_at_input", False)
+    if d_model is None:
+        raise RuntimeError("Cannot infer d_model from original memory attention")
+    model.memory_attention = MemoryAttentionONNX(
+        onnx_path=onnx_path,
+        d_model=d_model,
+        batch_first=batch_first,
+        pos_enc_at_input=pos_enc_at_input,
+        providers=providers,
+    )
+    return model
