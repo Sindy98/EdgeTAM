@@ -317,3 +317,52 @@ class PerceiverResampler(nn.Module):
         latents_2d = self.norm(latents_2d)
 
         return latents_2d, pos_2d
+
+
+# ONNX Runtime wrapper for PerceiverResampler
+class PerceiverResamplerONNX(nn.Module):
+    def __init__(self, onnx_path: str, providers=None):
+        super().__init__()
+        self.onnx_path = onnx_path
+        try:
+            import onnxruntime as ort  # type: ignore
+        except Exception as e:
+            raise RuntimeError("onnxruntime is required to use PerceiverResamplerONNX") from e
+        if providers is None:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        self._ort_sess = ort.InferenceSession(self.onnx_path, providers=providers)
+
+    def forward(self, x, pos=None):
+        device = x.device
+        dtype = x.dtype
+        
+        inputs = {
+            "x": x.detach().to("cpu").float().numpy(),
+            "pos": pos.detach().to("cpu").float().numpy(),
+        }
+        latents_np, pos_np = self._ort_sess.run(
+            ["latents_2d", "pos_2d"], inputs
+        )
+        
+        latents = torch.from_numpy(latents_np).to(device=device, dtype=dtype)
+        pos = torch.from_numpy(pos_np).to(device=device, dtype=dtype)
+        return latents, pos
+
+
+def replace_spatial_perceiver_with_onnx(model: nn.Module, onnx_path: str, providers=None):
+    """Replace model.spatial_perceiver with ONNX-backed module.
+
+    Example:
+        model = build_sam2_video_predictor(...)
+        replace_spatial_perceiver_with_onnx(model, "onnx_models/perceiver.onnx")
+    """
+    if not hasattr(model, "spatial_perceiver"):
+        raise AttributeError("Model has no attribute 'spatial_perceiver'")
+    if model.spatial_perceiver is None:
+        raise RuntimeError("Model.spatial_perceiver is None - cannot replace with ONNX")
+    
+    model.spatial_perceiver = PerceiverResamplerONNX(
+        onnx_path=onnx_path,
+        providers=providers,
+    )
+    return model

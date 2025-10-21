@@ -179,3 +179,56 @@ class MemoryEncoder(nn.Module):
         pos = self.position_encoding(x).to(x.dtype)
 
         return {"vision_features": x, "vision_pos_enc": [pos]}
+
+
+# ONNX Runtime wrapper for MemoryEncoder
+class MemoryEncoderONNX(nn.Module):
+    def __init__(self, onnx_path: str, providers=None):
+        super().__init__()
+        self.onnx_path = onnx_path
+        try:
+            import onnxruntime as ort  # type: ignore
+        except Exception as e:
+            raise RuntimeError("onnxruntime is required to use MemoryEncoderONNX") from e
+        if providers is None:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        self._ort_sess = ort.InferenceSession(self.onnx_path, providers=providers)
+
+    def forward(
+        self,
+        pix_feat: torch.Tensor,
+        masks: torch.Tensor,
+        skip_mask_sigmoid: bool = False,
+    ) -> dict:
+        device = pix_feat.device
+        dtype = pix_feat.dtype
+        
+        inputs = {
+            "pix_feat": pix_feat.detach().to("cpu").float().numpy(),
+            "masks": masks.detach().to("cpu").float().numpy(),
+        }
+        vision_features_np, vision_pos_enc_np = self._ort_sess.run(
+            ["vision_features", "vision_pos_enc"], inputs
+        )
+        
+        vision_features = torch.from_numpy(vision_features_np).to(device=device, dtype=dtype)
+        vision_pos_enc = torch.from_numpy(vision_pos_enc_np).to(device=device, dtype=dtype)
+        
+        return {"vision_features": vision_features, "vision_pos_enc": [vision_pos_enc]}
+
+
+def replace_memory_encoder_with_onnx(model: nn.Module, onnx_path: str, providers=None):
+    """Replace model.memory_encoder with ONNX-backed module.
+
+    Example:
+        model = build_sam2_video_predictor(...)
+        replace_memory_encoder_with_onnx(model, "onnx_models/memory_encoder.onnx")
+    """
+    if not hasattr(model, "memory_encoder"):
+        raise AttributeError("Model has no attribute 'memory_encoder'")
+    
+    model.memory_encoder = MemoryEncoderONNX(
+        onnx_path=onnx_path,
+        providers=providers,
+    )
+    return model

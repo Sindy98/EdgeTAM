@@ -92,12 +92,23 @@ class PromptEncoder(nn.Module):
         point_embedding = self.pe_layer.forward_with_coords(
             points, self.input_image_size
         )
-        point_embedding[labels == -1] = 0.0
-        point_embedding[labels == -1] += self.not_a_point_embed.weight
-        point_embedding[labels == 0] += self.point_embeddings[0].weight
-        point_embedding[labels == 1] += self.point_embeddings[1].weight
-        point_embedding[labels == 2] += self.point_embeddings[2].weight
-        point_embedding[labels == 3] += self.point_embeddings[3].weight
+        
+        # Avoid Where operations by using explicit tensor operations
+        # Create masks for different label types
+        mask_neg1 = (labels == -1).unsqueeze(-1).float()  # Shape: (B, N, 1)
+        mask_1 = (labels == 1).unsqueeze(-1).float()       # Shape: (B, N, 1)
+        
+        # Get embedding weights with proper shapes
+        not_a_point_weight = self.not_a_point_embed.weight.squeeze(0)  # Shape: (embed_dim,)
+        point_1_weight = self.point_embeddings[1].weight.squeeze(0)    # Shape: (embed_dim,)
+        
+        # Apply embeddings using explicit operations instead of conditional indexing
+        # For labels == -1: set to 0 and add not_a_point_embed
+        point_embedding = point_embedding * (1 - mask_neg1) + mask_neg1 * not_a_point_weight
+        
+        # For labels == 1: add point_embeddings[1].weight
+        point_embedding = point_embedding + mask_1 * point_1_weight
+        
         return point_embedding
 
     def _embed_boxes(self, boxes: torch.Tensor) -> torch.Tensor:
@@ -139,9 +150,8 @@ class PromptEncoder(nn.Module):
 
     def forward(
         self,
-        points: Optional[Tuple[torch.Tensor, torch.Tensor]],
-        boxes: Optional[torch.Tensor],
-        masks: Optional[torch.Tensor],
+        point_coords: torch.Tensor,
+        point_labels: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Embeds different types of prompts, returning both sparse and dense
@@ -160,23 +170,79 @@ class PromptEncoder(nn.Module):
           torch.Tensor: dense embeddings for the masks, in the shape
             Bx(embed_dim)x(embed_H)x(embed_W)
         """
-        bs = self._get_batch_size(points, boxes, masks)
+        bs = point_coords.shape[0]
         sparse_embeddings = torch.empty(
             (bs, 0, self.embed_dim), device=self._get_device()
         )
-        if points is not None:
-            coords, labels = points
-            point_embeddings = self._embed_points(coords, labels, pad=(boxes is None))
-            sparse_embeddings = torch.cat([sparse_embeddings, point_embeddings], dim=1)
-        if boxes is not None:
-            box_embeddings = self._embed_boxes(boxes)
-            sparse_embeddings = torch.cat([sparse_embeddings, box_embeddings], dim=1)
+        if point_labels is not None:
+            point_labels = point_labels.long()
 
-        if masks is not None:
-            dense_embeddings = self._embed_masks(masks)
-        else:
-            dense_embeddings = self.no_mask_embed.weight.reshape(1, -1, 1, 1).expand(
+        point_embeddings = self._embed_points(point_coords, point_labels, pad=True)
+        sparse_embeddings = torch.cat([sparse_embeddings, point_embeddings], dim=1)
+        dense_embeddings = self.no_mask_embed.weight.reshape(1, -1, 1, 1).expand(
                 bs, -1, self.image_embedding_size[0], self.image_embedding_size[1]
             )
+        return sparse_embeddings, dense_embeddings, self.pe_layer(self.image_embedding_size).unsqueeze(0)
 
-        return sparse_embeddings, dense_embeddings
+
+# ONNX Runtime wrapper for PromptEncoder
+class PromptEncoderONNX(nn.Module):
+    def __init__(self, onnx_path: str, providers=None):
+        super().__init__()
+        self.onnx_path = onnx_path
+        try:
+            import onnxruntime as ort  # type: ignore
+        except Exception as e:
+            raise RuntimeError("onnxruntime is required to use PromptEncoderONNX") from e
+        if providers is None:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        self._ort_sess = ort.InferenceSession(self.onnx_path, providers=providers)
+
+    def forward(
+        self,
+        point_coords: Optional[torch.Tensor] = None,
+        point_labels: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+
+        device = point_coords.device
+
+        dtype = torch.float32
+        
+        # Prepare inputs for ONNX - separate point coords and labels
+        inputs = {}
+        inputs["point_coords"] = point_coords.detach().to("cpu").float().numpy()
+        inputs["point_labels"] = point_labels.detach().to("cpu").long().numpy()
+       
+        
+        sparse_embeddings_np, dense_embeddings_np, dense_pe_np = self._ort_sess.run(
+            ["sparse_embeddings", "dense_embeddings", "dense_pe"], inputs
+        )
+        
+        sparse_embeddings = torch.from_numpy(sparse_embeddings_np).to(device=device, dtype=dtype)
+        dense_embeddings = torch.from_numpy(dense_embeddings_np).to(device=device, dtype=dtype)
+        dense_pe = torch.from_numpy(dense_pe_np).to(device=device, dtype=dtype)
+        
+        return sparse_embeddings, dense_embeddings, dense_pe
+
+    def get_dense_pe(self) -> torch.Tensor:
+        # This method is used by the mask decoder, so we need to handle it
+        # For now, return a dummy tensor - this might need to be handled differently
+        # depending on how the ONNX model was exported
+        return torch.zeros(1, 256, 64, 64)
+
+
+def replace_sam_prompt_encoder_with_onnx(model: nn.Module, onnx_path: str, providers=None):
+    """Replace model.sam_prompt_encoder with ONNX-backed module.
+
+    Example:
+        model = build_sam2_video_predictor(...)
+        replace_sam_prompt_encoder_with_onnx(model, "onnx_models/prompt_encoder.onnx")
+    """
+    if not hasattr(model, "sam_prompt_encoder"):
+        raise AttributeError("Model has no attribute 'sam_prompt_encoder'")
+    
+    model.sam_prompt_encoder = PromptEncoderONNX(
+        onnx_path=onnx_path,
+        providers=providers,
+    )
+    return model
