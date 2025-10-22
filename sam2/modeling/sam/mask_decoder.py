@@ -177,36 +177,33 @@ class MaskDecoder(nn.Module):
         """Predicts masks. See 'forward' for more details."""
         # Concatenate output tokens
         s = 0
-        if self.pred_obj_scores:
-            output_tokens = torch.cat(
-                [
-                    self.obj_score_token.weight,
-                    self.iou_token.weight,
-                    self.mask_tokens.weight,
-                ],
-                dim=0,
-            )
-            s = 1
-        else:
-            output_tokens = torch.cat(
-                [self.iou_token.weight, self.mask_tokens.weight], dim=0
-            )
+        with torch.no_grad():
+            if self.pred_obj_scores:
+                output_tokens = torch.cat(
+                    [
+                        self.obj_score_token.weight,
+                        self.iou_token.weight,
+                        self.mask_tokens.weight,
+                    ],
+                    dim=0,
+                )
+                s = 1
+            else:
+                output_tokens = torch.cat(
+                    [self.iou_token.weight, self.mask_tokens.weight], dim=0
+                )
         output_tokens = output_tokens.unsqueeze(0).expand(
             sparse_prompt_embeddings.size(0), -1, -1
         )
         tokens = torch.cat((output_tokens, sparse_prompt_embeddings), dim=1)
 
-        # Expand per-image data in batch direction to be per-mask
-        if repeat_image:
-            src = torch.repeat_interleave(image_embeddings, tokens.shape[0], dim=0)
-        else:
-            assert image_embeddings.shape[0] == tokens.shape[0]
-            src = image_embeddings
+
+        src = image_embeddings
         src = src + dense_prompt_embeddings
         assert (
             image_pe.size(0) == 1
         ), "image_pe should have size 1 in batch dim (from `get_dense_pe()`)"
-        pos_src = torch.repeat_interleave(image_pe, tokens.shape[0], dim=0)
+        pos_src = torch.repeat_interleave(image_pe, 1, dim=0)
         b, c, h, w = src.shape
 
         # Run the transformer

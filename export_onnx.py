@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 
 from sam2.build_sam import build_sam2_video_predictor
+from export_mask_decoder_separate import export_all_mask_decoder_components
+from device_consistency_fix import wrap_for_onnx_export, ensure_model_on_device
 
 
 def export_memory_attention(model, out_dir: str, opset: int = 17):
@@ -198,7 +200,9 @@ def export_prompt_encoder(model, out_dir: str, opset: int = 17):
             
             return sparse_embeddings, dense_embeddings, dense_pe
     
-    wrapper = PromptEncWrapper(prompt_enc).to(model.device).eval()
+    # Ensure device consistency for ONNX export
+    prompt_enc = ensure_model_on_device(prompt_enc, model.device)
+    wrapper = wrap_for_onnx_export(PromptEncWrapper(prompt_enc)).to(model.device).eval()
     
     output_path = os.path.join(out_dir, "prompt_encoder.onnx")
     torch.onnx.export(
@@ -222,115 +226,7 @@ def export_prompt_encoder(model, out_dir: str, opset: int = 17):
     print (len(session.get_inputs()))
     return output_path
 
-def export_mask_decoder(model, out_dir: str, opset: int = 17) -> str:
-    """Export the mask decoder component to ONNX format."""
-    mask_decoder = model.sam_mask_decoder
-    
-    # Get dimensions from the model
-    transformer_dim = mask_decoder.transformer_dim
-    image_embedding_size = model.sam_image_embedding_size
-    
-    # Create dummy inputs
-    batch_size = 1
-    num_prompts = 4  # Number of prompt tokens
-    
-    # Image embeddings: (B, C, H, W)
-    image_embeddings = torch.randn(
-        batch_size, transformer_dim, image_embedding_size, image_embedding_size,
-        device=model.device
-    )
-    
-    # Image positional encoding: (B, C, H, W)
-    image_pe = torch.randn(
-        batch_size, transformer_dim, image_embedding_size, image_embedding_size,
-        device=model.device
-    )
-    
-    # Sparse prompt embeddings: (B, num_prompts, C)
-    sparse_prompt_embeddings = torch.randn(
-        batch_size, num_prompts, transformer_dim, device=model.device
-    )
-    
-    # Dense prompt embeddings: (B, C, H, W)
-    dense_prompt_embeddings = torch.randn(
-        batch_size, transformer_dim, image_embedding_size, image_embedding_size,
-        device=model.device
-    )
-    
-    # High resolution features (if used)
-    high_res_features = None
-    if mask_decoder.use_high_res_features:
-        high_res_features = [
-            torch.randn(batch_size, transformer_dim, image_embedding_size * 2, image_embedding_size * 2, device=model.device),
-            torch.randn(batch_size, transformer_dim // 2, image_embedding_size * 4, image_embedding_size * 4, device=model.device),
-        ]
-    
-    class MaskDecoderWrapper(nn.Module):
-        """Wrapper to handle the mask decoder forward pass for ONNX export."""
-        
-        def __init__(self, inner):
-            super().__init__()
-            self.inner = inner
-            
-        def forward(
-            self,
-            image_embeddings,
-            image_pe,
-            sparse_prompt_embeddings,
-            dense_prompt_embeddings,
-            multimask_output=False,
-            repeat_image=True,
-            high_res_features=None,
-        ):
-            return self.inner(
-                image_embeddings=image_embeddings,
-                image_pe=image_pe,
-                sparse_prompt_embeddings=sparse_prompt_embeddings,
-                dense_prompt_embeddings=dense_prompt_embeddings,
-                multimask_output=multimask_output,
-                repeat_image=repeat_image,
-                high_res_features=high_res_features,
-            )
-    
-    wrapper = MaskDecoderWrapper(mask_decoder).to(model.device).eval()
-    
-    # Prepare input tuple for ONNX export
-    input_tuple = (image_embeddings, image_pe, sparse_prompt_embeddings, dense_prompt_embeddings)
-    
-    # Add high resolution features if present
-    if high_res_features is not None:
-        input_tuple = input_tuple + tuple(high_res_features)
-    
-    output_path = os.path.join(out_dir, "mask_decoder.onnx")
-    
-    # Export to ONNX
-    torch.onnx.export(
-        wrapper,
-        input_tuple,
-        output_path,
-        export_params=True,
-        opset_version=opset,
-        do_constant_folding=True,
-        input_names=[
-            "image_embeddings", 
-            "image_pe", 
-            "sparse_prompt_embeddings", 
-            "dense_prompt_embeddings"
-        ] + ([f"high_res_features_{i}" for i in range(len(high_res_features))] if high_res_features else []),
-        output_names=["masks", "iou_pred", "sam_tokens_out", "object_score_logits"],
-        dynamic_axes={
-            "image_embeddings": {0: "batch", 2: "H", 3: "W"},
-            "image_pe": {0: "batch", 2: "H", 3: "W"},
-            "sparse_prompt_embeddings": {0: "batch", 1: "num_prompts"},
-            "dense_prompt_embeddings": {0: "batch", 2: "H", 3: "W"},
-            "masks": {0: "batch", 1: "num_masks", 2: "H", 3: "W"},
-            "iou_pred": {0: "batch", 1: "num_masks"},
-            "sam_tokens_out": {0: "batch", 1: "num_tokens"},
-            "object_score_logits": {0: "batch"},
-        },
-    )
-    
-    return output_path
+
 def main():
     parser = argparse.ArgumentParser(description="Export SAM2 components to ONNX")
     parser.add_argument(
@@ -366,7 +262,12 @@ def main():
     # paths["memory_attention"] = export_memory_attention(model, args.out_dir, args.opset)
     # paths["memory_encoder"] = export_memory_encoder(model, args.out_dir, args.opset)
     # perc = export_perceiver(model, args.out_dir, args.opset)
-    paths["prompt_encoder"] = export_prompt_encoder(model, args.out_dir, args.opset)
+    # paths["prompt_encoder"] = export_prompt_encoder(model, args.out_dir, args.opset)
+    
+    # Export mask decoder components (main, conv_s0, conv_s1)
+    mask_decoder_paths = export_all_mask_decoder_components(model, args.out_dir, args.opset)
+    paths.update(mask_decoder_paths)
+    
     # if perc is not None:
     #     paths["perceiver"] = perc
     # paths["position_encoding"] = export_position_encoding(model, args.out_dir, args.opset)
