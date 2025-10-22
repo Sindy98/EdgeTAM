@@ -15,6 +15,7 @@ from sam2.modeling.memory_encoder import replace_memory_encoder_with_onnx
 from sam2.modeling.perceiver import replace_spatial_perceiver_with_onnx
 from sam2.modeling.sam.prompt_encoder import replace_sam_prompt_encoder_with_onnx
 from export_mask_decoder_separate import replace_sam_mask_decoder_with_onnx_comprehensive
+from sam2.sam2_top_layer_predictor import SAM2TopLayerPredictor
 def get_image(path, image_size: int):
     if not os.path.exists(path):
         raise FileNotFoundError(f"Image not found: {path}")
@@ -50,7 +51,11 @@ class SequentialPredictor:
             device: Device to run inference on
         """
         self.device = device
-        self.predictor = build_sam2_video_predictor(model_cfg, checkpoint_path, device=device)
+        predictor = build_sam2_video_predictor(model_cfg, checkpoint_path, device=device)
+        self.predictor = SAM2TopLayerPredictor(predictor, fill_hole_area=predictor.fill_hole_area,
+                                               non_overlap_masks=predictor.non_overlap_masks,
+                                               clear_non_cond_mem_around_input=predictor.clear_non_cond_mem_around_input,
+                                               )
         # replace_memory_attention_with_onnx(
         #     self.predictor,
         #     onnx_path="onnx_models/memory_attention.onnx",
