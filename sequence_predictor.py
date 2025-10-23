@@ -132,9 +132,6 @@ class SequentialPredictor:
         self.inference_state["tracking_has_started"] = False
         self.inference_state["frames_already_tracked"] = {}
         
-        # Warm up the visual backbone on the first frame
-        self.predictor._get_image_feature(self.inference_state, frame_idx=0, batch_size=1)
-        
         self.current_frame_idx = 0
         
         return {
