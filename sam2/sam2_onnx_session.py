@@ -207,21 +207,29 @@ class SAM2AddPointsONNXWrapper:
         # Update inference state with outputs (similar to original implementation)
         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
         
-        # Store outputs in the appropriate structure
-        storage_key = "cond_frame_outputs"  # Assuming initial conditioning frame
-        if obj_idx not in inference_state["output_dict_per_obj"]:
-            inference_state["output_dict_per_obj"][obj_idx] = {
-                "cond_frame_outputs": {},
-                "non_cond_frame_outputs": {},
-            }
+        # Determine if this is an initial conditioning frame
+        is_init_cond_frame = frame_idx not in inference_state["frames_already_tracked"]
+        is_cond = is_init_cond_frame  # Assuming initial conditioning frame
+        storage_key = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
         
-        inference_state["output_dict_per_obj"][obj_idx][storage_key][frame_idx] = {
-            "pred_masks": pred_masks,
+        # Create consolidated output similar to original implementation
+        consolidated_out = {
             "maskmem_features": maskmem_features,
             "maskmem_pos_enc": [maskmem_pos_enc],  # Wrap in list for consistency
+            "pred_masks": pred_masks,
             "obj_ptr": obj_ptr,
             "object_score_logits": object_score_logits,
+            "pred_masks_video_res": video_res_masks,  # Add video resolution masks
         }
+        
+        # Store in the main output_dict (this was missing!)
+        inference_state["output_dict"][storage_key][frame_idx] = consolidated_out
+        
+        # Update consolidated frame indices
+        inference_state["consolidated_frame_inds"][storage_key].add(frame_idx)
+        
+        # Store per-object slices in output_dict_per_obj
+        self._add_output_per_object(inference_state, frame_idx, consolidated_out, storage_key)
         
         # Mark frame as tracked
         inference_state["frames_already_tracked"][frame_idx] = {
@@ -230,6 +238,30 @@ class SAM2AddPointsONNXWrapper:
         }
         
         return frame_idx, [obj_id], video_res_masks
+    
+    def _add_output_per_object(self, inference_state: Dict[str, Any], frame_idx: int, consolidated_out: Dict[str, Any], storage_key: str):
+        """
+        Split a multi-object output into per-object output slices and add them into
+        `output_dict_per_obj`. The resulting slices share the same tensor storage.
+        """
+        maskmem_features = consolidated_out["maskmem_features"]
+        maskmem_pos_enc = consolidated_out["maskmem_pos_enc"]
+        
+        output_dict_per_obj = inference_state["output_dict_per_obj"]
+        for obj_idx, obj_output_dict in output_dict_per_obj.items():
+            obj_slice = slice(obj_idx, obj_idx + 1)
+            obj_out = {
+                "maskmem_features": None,
+                "maskmem_pos_enc": None,
+                "pred_masks": consolidated_out["pred_masks"][obj_slice],
+                "obj_ptr": consolidated_out["obj_ptr"][obj_slice],
+                "object_score_logits": consolidated_out["object_score_logits"][obj_slice],
+            }
+            if maskmem_features is not None:
+                obj_out["maskmem_features"] = maskmem_features[obj_slice]
+            if maskmem_pos_enc is not None:
+                obj_out["maskmem_pos_enc"] = [x[obj_slice] for x in maskmem_pos_enc]
+            obj_output_dict[storage_key][frame_idx] = obj_out
     
     def _obj_id_to_idx(self, inference_state: Dict[str, Any], obj_id: int) -> int:
         """Map client-side object id to model-side object index."""
