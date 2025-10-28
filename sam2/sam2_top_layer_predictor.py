@@ -22,16 +22,8 @@ class SAM2TopLayerPredictor:
     
     def __init__(
         self,
-        model_predictor,
-        fill_hole_area=0,
-        non_overlap_masks=False,
-        clear_non_cond_mem_around_input=False,
-        clear_non_cond_mem_for_multi_obj=False,
-        add_all_frames_to_correct_as_cond=False,
         onnx_model_path=None,
-        use_onnx=False,
         onnx_propagate_model_path=None,
-        use_onnx_propagate=False,
     ):
         """
         Initialize the top layer predictor.
@@ -48,35 +40,22 @@ class SAM2TopLayerPredictor:
             onnx_propagate_model_path: Path to ONNX model file for propagate functionality
             use_onnx_propagate: Whether to use ONNX session for propagate instead of original model
         """
-        self.model_predictor = model_predictor
-        self.fill_hole_area = fill_hole_area
-        self.non_overlap_masks = non_overlap_masks
-        self.clear_non_cond_mem_around_input = clear_non_cond_mem_around_input
-        self.clear_non_cond_mem_for_multi_obj = clear_non_cond_mem_for_multi_obj
-        self.add_all_frames_to_correct_as_cond = add_all_frames_to_correct_as_cond
-        self.use_onnx = use_onnx
-        self.use_onnx_propagate = use_onnx_propagate
+
+        self.fill_hole_area = 8
+        self.non_overlap_masks = False
+        self.clear_non_cond_mem_around_input = False
+        self.clear_non_cond_mem_for_multi_obj = False
+        self.add_all_frames_to_correct_as_cond = False
+        self.image_size = 1024
+        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        self.hidden_dim = 256
+        self.non_overlap_masks_for_mem_enc = False
         
-        # Store configuration for direct use
-        self.image_size = model_predictor.image_size
-        self.device = model_predictor.device
-        self.hidden_dim = model_predictor.hidden_dim
-        self.non_overlap_masks_for_mem_enc = getattr(model_predictor, 'non_overlap_masks_for_mem_enc', False)
         
-        # Initialize ONNX wrappers if requested
-        if self.use_onnx:
-            if onnx_model_path is None:
-                raise ValueError("onnx_model_path must be provided when use_onnx=True")
-            self.onnx_wrapper = SAM2AddPointsONNXWrapper(onnx_model_path, self.device)
-        else:
-            self.onnx_wrapper = None
-            
-        if self.use_onnx_propagate:
-            if onnx_propagate_model_path is None:
-                raise ValueError("onnx_propagate_model_path must be provided when use_onnx_propagate=True")
-            self.onnx_propagate_wrapper = SAM2PropagateONNXWrapper(onnx_propagate_model_path, self.device)
-        else:
-            self.onnx_propagate_wrapper = None
+        self.onnx_wrapper = SAM2AddPointsONNXWrapper(onnx_model_path, self.device)
+    
+        self.onnx_propagate_wrapper = SAM2PropagateONNXWrapper(onnx_propagate_model_path, self.device)
+       
 
     @torch.inference_mode()
     def add_new_points_or_box(
@@ -107,30 +86,18 @@ class SAM2TopLayerPredictor:
         Returns:
             tuple: (frame_idx, obj_ids, video_res_masks)
         """
-        # Use ONNX session if enabled, otherwise delegate to original model
-        if self.use_onnx and self.onnx_wrapper is not None:
-            return self.onnx_wrapper.add_new_points_or_box(
-                inference_state=inference_state,
-                frame_idx=frame_idx,
-                obj_id=obj_id,
-                points=points,
-                labels=labels,
-                clear_old_points=clear_old_points,
-                normalize_coords=normalize_coords,
-                box=box,
-            )
-        else:
-            # Delegate to the model predictor's add_new_points_or_box method
-            return self.model_predictor.add_new_points_or_box(
-                inference_state=inference_state,
-                frame_idx=frame_idx,
-                obj_id=obj_id,
-                points=points,
-                labels=labels,
-                clear_old_points=clear_old_points,
-                normalize_coords=normalize_coords,
-                box=box,
-            )
+       
+        return self.onnx_wrapper.add_new_points_or_box(
+            inference_state=inference_state,
+            frame_idx=frame_idx,
+            obj_id=obj_id,
+            points=points,
+            labels=labels,
+            clear_old_points=clear_old_points,
+            normalize_coords=normalize_coords,
+            box=box,
+        )
+        
 
     @torch.inference_mode()
     def propagate_in_video(
@@ -153,22 +120,14 @@ class SAM2TopLayerPredictor:
         Yields:
             tuple: (frame_idx, obj_ids, video_res_masks) for each frame
         """
-        # Use ONNX propagation if enabled, otherwise delegate to original model
-        if self.use_onnx_propagate and self.onnx_propagate_wrapper is not None:
-            yield from self.onnx_propagate_wrapper.propagate_in_video(
-                inference_state=inference_state,
-                start_frame_idx=start_frame_idx,
-                max_frame_num_to_track=max_frame_num_to_track,
-                reverse=reverse,
-            )
-        else:
-            # Delegate to the model predictor's propagate_in_video method
-            yield from self.model_predictor.propagate_in_video(
-                inference_state=inference_state,
-                start_frame_idx=start_frame_idx,
-                max_frame_num_to_track=max_frame_num_to_track,
-                reverse=reverse,
-            )
+
+        yield from self.onnx_propagate_wrapper.propagate_in_video(
+            inference_state=inference_state,
+            start_frame_idx=start_frame_idx,
+            max_frame_num_to_track=max_frame_num_to_track,
+            reverse=reverse,
+        )
+
 
     # State management methods (these are used internally by the main methods)
     
@@ -263,7 +222,3 @@ class SAM2TopLayerPredictor:
                 obj_out["maskmem_pos_enc"] = [x[obj_slice] for x in maskmem_pos_enc]
             obj_output_dict[storage_key][frame_idx] = obj_out
 
-    # Delegate model-specific methods to the underlying model predictor
-    def __getattr__(self, name):
-        """Delegate unknown attributes to the model predictor."""
-        return getattr(self.model_predictor, name)
