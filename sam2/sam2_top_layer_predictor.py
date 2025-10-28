@@ -10,6 +10,7 @@ import torch
 import numpy as np
 from sam2.modeling.sam2_base import NO_OBJ_SCORE
 from sam2.utils.misc import concat_points, load_video_frames
+from sam2.sam2_onnx_session import SAM2AddPointsONNXWrapper
 
 
 class SAM2TopLayerPredictor:
@@ -27,6 +28,8 @@ class SAM2TopLayerPredictor:
         clear_non_cond_mem_around_input=False,
         clear_non_cond_mem_for_multi_obj=False,
         add_all_frames_to_correct_as_cond=False,
+        onnx_model_path=None,
+        use_onnx=False,
     ):
         """
         Initialize the top layer predictor.
@@ -38,6 +41,8 @@ class SAM2TopLayerPredictor:
             clear_non_cond_mem_around_input: Whether to clear non-conditioning memory
             clear_non_cond_mem_for_multi_obj: Whether to clear memory for multi-object
             add_all_frames_to_correct_as_cond: Whether to add correction frames as conditioning
+            onnx_model_path: Path to ONNX model file for add_points functionality
+            use_onnx: Whether to use ONNX session for add_points instead of original model
         """
         self.model_predictor = model_predictor
         self.fill_hole_area = fill_hole_area
@@ -45,12 +50,21 @@ class SAM2TopLayerPredictor:
         self.clear_non_cond_mem_around_input = clear_non_cond_mem_around_input
         self.clear_non_cond_mem_for_multi_obj = clear_non_cond_mem_for_multi_obj
         self.add_all_frames_to_correct_as_cond = add_all_frames_to_correct_as_cond
+        self.use_onnx = use_onnx
         
         # Store configuration for direct use
         self.image_size = model_predictor.image_size
         self.device = model_predictor.device
         self.hidden_dim = model_predictor.hidden_dim
         self.non_overlap_masks_for_mem_enc = getattr(model_predictor, 'non_overlap_masks_for_mem_enc', False)
+        
+        # Initialize ONNX wrapper if requested
+        if self.use_onnx:
+            if onnx_model_path is None:
+                raise ValueError("onnx_model_path must be provided when use_onnx=True")
+            self.onnx_wrapper = SAM2AddPointsONNXWrapper(onnx_model_path, self.device)
+        else:
+            self.onnx_wrapper = None
 
     @torch.inference_mode()
     def add_new_points_or_box(
@@ -81,17 +95,30 @@ class SAM2TopLayerPredictor:
         Returns:
             tuple: (frame_idx, obj_ids, video_res_masks)
         """
-        # Delegate to the model predictor's add_new_points_or_box method
-        return self.model_predictor.add_new_points_or_box(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
-            obj_id=obj_id,
-            points=points,
-            labels=labels,
-            clear_old_points=clear_old_points,
-            normalize_coords=normalize_coords,
-            box=box,
-        )
+        # Use ONNX session if enabled, otherwise delegate to original model
+        if self.use_onnx and self.onnx_wrapper is not None:
+            return self.onnx_wrapper.add_new_points_or_box(
+                inference_state=inference_state,
+                frame_idx=frame_idx,
+                obj_id=obj_id,
+                points=points,
+                labels=labels,
+                clear_old_points=clear_old_points,
+                normalize_coords=normalize_coords,
+                box=box,
+            )
+        else:
+            # Delegate to the model predictor's add_new_points_or_box method
+            return self.model_predictor.add_new_points_or_box(
+                inference_state=inference_state,
+                frame_idx=frame_idx,
+                obj_id=obj_id,
+                points=points,
+                labels=labels,
+                clear_old_points=clear_old_points,
+                normalize_coords=normalize_coords,
+                box=box,
+            )
 
     @torch.inference_mode()
     def propagate_in_video(

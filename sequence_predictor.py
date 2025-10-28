@@ -55,6 +55,8 @@ class SequentialPredictor:
         self.predictor = SAM2TopLayerPredictor(predictor, fill_hole_area=predictor.fill_hole_area,
                                                non_overlap_masks=predictor.non_overlap_masks,
                                                clear_non_cond_mem_around_input=predictor.clear_non_cond_mem_around_input,
+                                                onnx_model_path="onnx_models/add_points_onnx.onnx",
+    use_onnx=True, 
                                                )
         # replace_memory_attention_with_onnx(
         #     self.predictor,

@@ -244,7 +244,7 @@ class SAM2VideoPredictor(SAM2Base):
         video_H = inference_state["video_height"]
         video_W = inference_state["video_width"]
         any_res_masks = any_res_masks.to(device, non_blocking=True)
-        if any_res_masks.shape[-2:] == (video_H, video_W):
+        if any_res_masks.shape[-2] == video_H and any_res_masks.shape[-1] == video_W:
             video_res_masks = any_res_masks
         else:
             video_res_masks = torch.nn.functional.interpolate(
