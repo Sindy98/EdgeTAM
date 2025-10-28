@@ -10,7 +10,7 @@ import torch
 import numpy as np
 from sam2.modeling.sam2_base import NO_OBJ_SCORE
 from sam2.utils.misc import concat_points, load_video_frames
-from sam2.sam2_onnx_session import SAM2AddPointsONNXWrapper, SAM2PropagateONNXWrapper
+from sam2.sam2_onnx_session import SAM2ONNXSession, SAM2PropagateONNXSession
 
 
 class SAM2TopLayerPredictor:
@@ -29,16 +29,8 @@ class SAM2TopLayerPredictor:
         Initialize the top layer predictor.
         
         Args:
-            model_predictor: The underlying SAM2VideoPredictor model
-            fill_hole_area: Area threshold for filling holes in masks
-            non_overlap_masks: Whether to apply non-overlapping constraints
-            clear_non_cond_mem_around_input: Whether to clear non-conditioning memory
-            clear_non_cond_mem_for_multi_obj: Whether to clear memory for multi-object
-            add_all_frames_to_correct_as_cond: Whether to add correction frames as conditioning
             onnx_model_path: Path to ONNX model file for add_points functionality
-            use_onnx: Whether to use ONNX session for add_points instead of original model
             onnx_propagate_model_path: Path to ONNX model file for propagate functionality
-            use_onnx_propagate: Whether to use ONNX session for propagate instead of original model
         """
 
         self.fill_hole_area = 8
@@ -51,10 +43,16 @@ class SAM2TopLayerPredictor:
         self.hidden_dim = 256
         self.non_overlap_masks_for_mem_enc = False
         
+        # Initialize ONNX sessions directly
+        if onnx_model_path:
+            self.onnx_session = SAM2ONNXSession(onnx_model_path, self.device)
+        else:
+            self.onnx_session = None
         
-        self.onnx_wrapper = SAM2AddPointsONNXWrapper(onnx_model_path, self.device)
-    
-        self.onnx_propagate_wrapper = SAM2PropagateONNXWrapper(onnx_propagate_model_path, self.device)
+        if onnx_propagate_model_path:
+            self.onnx_propagate_session = SAM2PropagateONNXSession(onnx_propagate_model_path, self.device)
+        else:
+            self.onnx_propagate_session = None
        
 
     @torch.inference_mode()
@@ -86,17 +84,102 @@ class SAM2TopLayerPredictor:
         Returns:
             tuple: (frame_idx, obj_ids, video_res_masks)
         """
-       
-        return self.onnx_wrapper.add_new_points_or_box(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
-            obj_id=obj_id,
+        
+        # Get current frame image
+        current_image = inference_state["images"][frame_idx].squeeze(0)  # (3, H, W)
+        
+        # Process points/box inputs
+        if points is None and box is None:
+            raise ValueError("At least one of points or box must be provided")
+        
+        if points is None:
+            points = torch.zeros(0, 2, dtype=torch.float32, device=self.device)
+        elif not isinstance(points, torch.Tensor):
+            points = torch.tensor(points, dtype=torch.float32, device=self.device)
+            
+        if labels is None:
+            labels = torch.zeros(0, dtype=torch.int64, device=self.device)
+        elif not isinstance(labels, torch.Tensor):
+            labels = torch.tensor(labels, dtype=torch.int64, device=self.device)
+
+        # Add batch dimension if needed
+        if points.dim() == 2:
+            points = points.unsqueeze(0)  # (1, N, 2)
+            labels = labels.unsqueeze(0)  # (1, N)
+        
+        # Handle box input
+        if box is not None:
+            if not clear_old_points:
+                raise ValueError(
+                    "Cannot add box without clearing old points, since "
+                    "box prompt must be provided before any point prompt"
+                )
+            if not isinstance(box, torch.Tensor):
+                box = torch.tensor(box, dtype=torch.float32, device=self.device)
+            box_coords = box.reshape(1, 2, 2)
+            box_labels = torch.tensor([2, 3], dtype=torch.int32, device=self.device)
+            box_labels = box_labels.reshape(1, 2)
+            points = torch.cat([box_coords, points], dim=1)
+            labels = torch.cat([box_labels, labels], dim=1)
+        
+        # Normalize coordinates if needed
+        if normalize_coords:
+            video_H = inference_state["video_height"]
+            video_W = inference_state["video_width"]
+            points = points / torch.tensor([video_W, video_H], device=self.device)
+        
+        # Prepare video metadata tensors
+        video_height = torch.tensor(inference_state["video_height"], device=self.device)
+        video_width = torch.tensor(inference_state["video_width"], device=self.device)
+        
+        # Run ONNX inference
+        outputs = self.onnx_session(
+            current_image=current_image,
             points=points,
             labels=labels,
-            clear_old_points=clear_old_points,
-            normalize_coords=normalize_coords,
-            box=box,
+            video_height=video_height,
+            video_width=video_width,
         )
+        
+        # Unpack outputs
+        (video_height_out, video_width_out, video_res_masks, 
+         pred_masks, maskmem_features, maskmem_pos_enc, 
+         obj_ptr, object_score_logits) = outputs
+        
+        # Update inference state with outputs
+        obj_idx = self._obj_id_to_idx(inference_state, obj_id)
+        
+        # Determine if this is an initial conditioning frame
+        is_init_cond_frame = frame_idx not in inference_state["frames_already_tracked"]
+        is_cond = is_init_cond_frame  # Assuming initial conditioning frame
+        storage_key = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
+        
+        # Create consolidated output similar to original implementation
+        consolidated_out = {
+            "maskmem_features": maskmem_features,
+            "maskmem_pos_enc": [maskmem_pos_enc],  # Wrap in list for consistency
+            "pred_masks": pred_masks,
+            "obj_ptr": obj_ptr,
+            "object_score_logits": object_score_logits,
+            "pred_masks_video_res": video_res_masks,  # Add video resolution masks
+        }
+        
+        # Store in the main output_dict
+        inference_state["output_dict"][storage_key][frame_idx] = consolidated_out
+        
+        # Update consolidated frame indices
+        inference_state["consolidated_frame_inds"][storage_key].add(frame_idx)
+        
+        # Store per-object slices in output_dict_per_obj
+        self._add_output_per_object(inference_state, frame_idx, consolidated_out, storage_key)
+        
+        # Mark frame as tracked
+        inference_state["frames_already_tracked"][frame_idx] = {
+            "reverse": False,
+            "obj_ids": [obj_id]
+        }
+        
+        return frame_idx, [obj_id], video_res_masks
         
 
     @torch.inference_mode()
@@ -120,14 +203,100 @@ class SAM2TopLayerPredictor:
         Yields:
             tuple: (frame_idx, obj_ids, video_res_masks) for each frame
         """
+        
+        # Prepare inference state (similar to original implementation)
+        self._propagate_in_video_preflight(inference_state)
 
-        yield from self.onnx_propagate_wrapper.propagate_in_video(
-            inference_state=inference_state,
-            start_frame_idx=start_frame_idx,
-            max_frame_num_to_track=max_frame_num_to_track,
-            reverse=reverse,
-        )
+        output_dict = inference_state["output_dict"]
+        obj_ids = inference_state["obj_ids"]
+        num_frames = inference_state["num_frames"]
+        batch_size = len(inference_state["obj_ids"])
+        
+        if len(output_dict["cond_frame_outputs"]) == 0:
+            raise RuntimeError("No points are provided; please add points first")
 
+        # Run propagation for each frame
+        for frame_idx in range(1, num_frames):
+            # Get current frame image
+            current_image = inference_state["images"][frame_idx].squeeze(0)  # (3, H, W)
+            
+            # Get memory features from previous frame
+            prev_frame_idx = frame_idx - 1
+            prev_out = None
+            
+            # Try to get previous output from cond_frame_outputs first, then non_cond_frame_outputs
+            for storage_key in ["cond_frame_outputs", "non_cond_frame_outputs"]:
+                if prev_frame_idx in output_dict[storage_key]:
+                    prev_out = output_dict[storage_key][prev_frame_idx]
+                    break
+            
+            if prev_out is None:
+                # No previous frame data, use zeros
+                prev_maskmem_features = torch.zeros(1, 512, 64, device=current_image.device)
+                prev_maskmem_pos_enc = torch.zeros(1, 512, 64, device=current_image.device)
+                prev_obj_ptr = torch.zeros(1, 256, device=current_image.device)
+                prev_object_score_logits = torch.zeros(1, 1, device=current_image.device)
+            else:
+                prev_maskmem_features = prev_out["maskmem_features"].to(current_image.device)
+                prev_maskmem_pos_enc = prev_out["maskmem_pos_enc"][0].to(current_image.device) if prev_out["maskmem_pos_enc"] else torch.zeros(1, 512, 64, device=current_image.device)
+                prev_obj_ptr = prev_out["obj_ptr"].to(current_image.device)
+                prev_object_score_logits = prev_out["object_score_logits"].to(current_image.device)
+            
+            # Prepare video metadata tensors
+            video_height = torch.tensor(inference_state["video_height"], device=current_image.device)
+            video_width = torch.tensor(inference_state["video_width"], device=current_image.device)
+            
+            # Run ONNX inference
+            outputs = self.onnx_propagate_session(
+                current_image=current_image,
+                prev_maskmem_features=prev_maskmem_features,
+                prev_maskmem_pos_enc=prev_maskmem_pos_enc,
+                prev_obj_ptr=prev_obj_ptr,
+                prev_object_score_logits=prev_object_score_logits,
+                video_height=video_height,
+                video_width=video_width,
+            )
+            
+            # Unpack outputs (simplified format)
+            (video_height_out, video_width_out, video_res_masks, prev_obj_ptr_out) = outputs
+            
+            yield frame_idx, obj_ids, video_res_masks
+
+    def _propagate_in_video_preflight(self, inference_state):
+        """Prepare inference_state and consolidate temporary outputs before tracking."""
+        # Tracking has started and we don't allow adding new objects until session is reset.
+        inference_state["tracking_has_started"] = True
+        batch_size = len(inference_state["obj_ids"])
+
+        # Consolidate per-object temporary outputs in "temp_output_dict_per_obj" and
+        # add them into "output_dict".
+        temp_output_dict_per_obj = inference_state["temp_output_dict_per_obj"]
+        output_dict = inference_state["output_dict"]
+        consolidated_frame_inds = inference_state["consolidated_frame_inds"]
+        
+        for is_cond in [False, True]:
+            # Separately consolidate conditioning and non-conditioning temp outputs
+            storage_key = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
+            # Find all the frames that contain temporary outputs for any objects
+            temp_frame_inds = set()
+            for obj_temp_output_dict in temp_output_dict_per_obj.values():
+                temp_frame_inds.update(obj_temp_output_dict[storage_key].keys())
+            consolidated_frame_inds[storage_key].update(temp_frame_inds)
+            
+            # For ONNX propagation, we'll skip the complex consolidation
+            # and just clear temporary outputs
+            for obj_temp_output_dict in temp_output_dict_per_obj.values():
+                obj_temp_output_dict[storage_key].clear()
+
+        # Edge case: if an output is added to "cond_frame_outputs", we remove any prior
+        # output on the same frame in "non_cond_frame_outputs"
+        for frame_idx in output_dict["cond_frame_outputs"]:
+            output_dict["non_cond_frame_outputs"].pop(frame_idx, None)
+        for obj_output_dict in inference_state["output_dict_per_obj"].values():
+            for frame_idx in obj_output_dict["cond_frame_outputs"]:
+                obj_output_dict["non_cond_frame_outputs"].pop(frame_idx, None)
+        for frame_idx in consolidated_frame_inds["cond_frame_outputs"]:
+            consolidated_frame_inds["non_cond_frame_outputs"].discard(frame_idx)
 
     # State management methods (these are used internally by the main methods)
     

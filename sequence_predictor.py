@@ -59,9 +59,9 @@ class SequentialPredictor:
         
 
 
-        print(f"  - Add Points ONNX model: {self.predictor.onnx_wrapper is not None}")
+        print(f"  - Add Points ONNX model: {self.predictor.onnx_session is not None}")
 
-        print(f"  - Propagate ONNX model: {self.predictor.onnx_propagate_wrapper is not None}")
+        print(f"  - Propagate ONNX model: {self.predictor.onnx_propagate_session is not None}")
 
         self.inference_state = None
         self.current_frame_idx = 0
