@@ -55,7 +55,7 @@ class SAM2VideoPredictor(SAM2Base):
     def _get_image_feature(self, inference_state, frame_idx, batch_size):
         """Get image features for a specific frame."""
         device = inference_state["device"]
-        image = inference_state["images"][frame_idx].to(device).float().unsqueeze(0)
+        image = inference_state["images"][-1].to(device).float().unsqueeze(0)
         backbone_out = self.forward_image(image)
 
         # expand the features to have the same dimension as the number of objects
