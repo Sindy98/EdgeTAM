@@ -63,9 +63,7 @@ class SAM2TopLayerPredictor:
         obj_id,
         points=None,
         labels=None,
-        clear_old_points=True,
         normalize_coords=True,
-        box=None,
     ):
         """
         Add new points or box to a frame and run inference.
@@ -85,52 +83,23 @@ class SAM2TopLayerPredictor:
             tuple: (frame_idx, obj_ids, video_res_masks)
         """
         
-        # Get current frame image
-        current_image = inference_state["images"][frame_idx].squeeze(0)  # (3, H, W)
-        
-        # Process points/box inputs
-        if points is None and box is None:
-            raise ValueError("At least one of points or box must be provided")
-        
-        if points is None:
-            points = torch.zeros(0, 2, dtype=torch.float32, device=self.device)
-        elif not isinstance(points, torch.Tensor):
-            points = torch.tensor(points, dtype=torch.float32, device=self.device)
-            
-        if labels is None:
-            labels = torch.zeros(0, dtype=torch.int64, device=self.device)
-        elif not isinstance(labels, torch.Tensor):
-            labels = torch.tensor(labels, dtype=torch.int64, device=self.device)
+        # Get current frame image as numpy array
+        current_image = inference_state["images"][frame_idx].squeeze(0).cpu().numpy()  # (3, H, W)
 
         # Add batch dimension if needed
-        if points.dim() == 2:
-            points = points.unsqueeze(0)  # (1, N, 2)
-            labels = labels.unsqueeze(0)  # (1, N)
-        
-        # Handle box input
-        if box is not None:
-            if not clear_old_points:
-                raise ValueError(
-                    "Cannot add box without clearing old points, since "
-                    "box prompt must be provided before any point prompt"
-                )
-            if not isinstance(box, torch.Tensor):
-                box = torch.tensor(box, dtype=torch.float32, device=self.device)
-            box_coords = box.reshape(1, 2, 2)
-            box_labels = torch.tensor([2, 3], dtype=torch.int32, device=self.device)
-            box_labels = box_labels.reshape(1, 2)
-            points = torch.cat([box_coords, points], dim=1)
-            labels = torch.cat([box_labels, labels], dim=1)
+        if points.ndim == 2:
+            points = points[np.newaxis, :, :]  # (1, N, 2)
+            labels = labels[np.newaxis, :]  # (1, N)
         
         # Normalize coordinates if needed
         if normalize_coords:
             video_H = inference_state["video_height"]
             video_W = inference_state["video_width"]
-            points = points / torch.tensor([video_W, video_H], device=self.device)
+            points = points / np.array([video_W, video_H], dtype=np.float32)
         
-        # Prepare video metadata tensors
-        video_height = torch.tensor(inference_state["video_height"], device=self.device)
-        video_width = torch.tensor(inference_state["video_width"], device=self.device)
+        # Prepare video metadata as scalars
+        video_height = inference_state["video_height"]
+        video_width = inference_state["video_width"]
         
         # Run ONNX inference
         outputs = self.onnx_session(
@@ -141,10 +110,18 @@ class SAM2TopLayerPredictor:
             video_width=video_width,
         )
         
-        # Unpack outputs
+        # Unpack outputs (now numpy arrays)
         (video_height_out, video_width_out, video_res_masks, 
          pred_masks, maskmem_features, maskmem_pos_enc, 
          obj_ptr, object_score_logits) = outputs
+        
+        # Convert outputs back to torch tensors for compatibility with existing code
+        video_res_masks = torch.from_numpy(video_res_masks)
+        pred_masks = torch.from_numpy(pred_masks)
+        maskmem_features = torch.from_numpy(maskmem_features)
+        maskmem_pos_enc = torch.from_numpy(maskmem_pos_enc)
+        obj_ptr = torch.from_numpy(obj_ptr)
+        object_score_logits = torch.from_numpy(object_score_logits)
         
         # Update inference state with outputs
         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
@@ -217,8 +194,8 @@ class SAM2TopLayerPredictor:
 
         # Run propagation for each frame
         for frame_idx in range(1, num_frames):
-            # Get current frame image
-            current_image = inference_state["images"][frame_idx].squeeze(0)  # (3, H, W)
+            # Get current frame image as numpy array
+            current_image = inference_state["images"][frame_idx].squeeze(0).cpu().numpy()  # (3, H, W)
             
             # Get memory features from previous frame
             prev_frame_idx = frame_idx - 1
@@ -231,20 +208,20 @@ class SAM2TopLayerPredictor:
                     break
             
             if prev_out is None:
-                # No previous frame data, use zeros
-                prev_maskmem_features = torch.zeros(1, 512, 64, device=current_image.device)
-                prev_maskmem_pos_enc = torch.zeros(1, 512, 64, device=current_image.device)
-                prev_obj_ptr = torch.zeros(1, 256, device=current_image.device)
-                prev_object_score_logits = torch.zeros(1, 1, device=current_image.device)
+                # No previous frame data, use zeros as numpy arrays
+                prev_maskmem_features = np.zeros((1, 512, 64), dtype=np.float32)
+                prev_maskmem_pos_enc = np.zeros((1, 512, 64), dtype=np.float32)
+                prev_obj_ptr = np.zeros((1, 256), dtype=np.float32)
+                prev_object_score_logits = np.zeros((1, 1), dtype=np.float32)
             else:
-                prev_maskmem_features = prev_out["maskmem_features"].to(current_image.device)
-                prev_maskmem_pos_enc = prev_out["maskmem_pos_enc"][0].to(current_image.device) if prev_out["maskmem_pos_enc"] else torch.zeros(1, 512, 64, device=current_image.device)
-                prev_obj_ptr = prev_out["obj_ptr"].to(current_image.device)
-                prev_object_score_logits = prev_out["object_score_logits"].to(current_image.device)
+                prev_maskmem_features = prev_out["maskmem_features"].cpu().numpy()
+                prev_maskmem_pos_enc = prev_out["maskmem_pos_enc"][0].cpu().numpy() if prev_out["maskmem_pos_enc"] else np.zeros((1, 512, 64), dtype=np.float32)
+                prev_obj_ptr = prev_out["obj_ptr"].cpu().numpy()
+                prev_object_score_logits = prev_out["object_score_logits"].cpu().numpy()
             
-            # Prepare video metadata tensors
-            video_height = torch.tensor(inference_state["video_height"], device=current_image.device)
-            video_width = torch.tensor(inference_state["video_width"], device=current_image.device)
+            # Prepare video metadata as scalars
+            video_height = inference_state["video_height"]
+            video_width = inference_state["video_width"]
             
             # Run ONNX inference
             outputs = self.onnx_propagate_session(
@@ -257,10 +234,13 @@ class SAM2TopLayerPredictor:
                 video_width=video_width,
             )
             
-            # Unpack outputs (simplified format)
+            # Unpack outputs (now numpy arrays)
             (video_height_out, video_width_out, video_res_masks, prev_obj_ptr_out) = outputs
             
-            yield frame_idx, obj_ids, video_res_masks
+            # Convert video_res_masks back to torch tensor for compatibility
+            video_res_masks_tensor = torch.from_numpy(video_res_masks)
+            
+            yield frame_idx, obj_ids, video_res_masks_tensor
 
     def _propagate_in_video_preflight(self, inference_state):
         """Prepare inference_state and consolidate temporary outputs before tracking."""

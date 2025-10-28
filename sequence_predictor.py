@@ -20,13 +20,16 @@ def get_image(path, image_size: int):
     if img_np.dtype == np.uint8:  # np.uint8 is expected for JPEG images
         img_np = img_np / 255.0
     
-    img = torch.from_numpy(img_np).permute(2, 0, 1)
-    # Compute mean and std from the image itself
-    img_mean = (0.485, 0.456, 0.406)
-    img_std = (0.229, 0.224, 0.225)
-    img_mean = torch.tensor(img_mean, dtype=torch.float32)[:, None, None]
-    img_std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
-    img = (img - img_mean) / img_std
+    # Convert to CHW format using numpy instead of torch
+    img_np = np.transpose(img_np, (2, 0, 1))  # (3, H, W)
+    
+    # Normalize using numpy operations
+    img_mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, np.newaxis, np.newaxis]
+    img_std = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, np.newaxis, np.newaxis]
+    img_np = (img_np - img_mean) / img_std
+    
+    # Convert to torch tensor for compatibility with existing code
+    img = torch.from_numpy(img_np)
     height, width = img_pil.size[1], img_pil.size[0]
     return img, height, width
 
@@ -185,7 +188,6 @@ class SequentialPredictor:
             obj_id=obj_id,
             points=points,
             labels=labels,
-            clear_old_points=True,
             normalize_coords=True
         )
     

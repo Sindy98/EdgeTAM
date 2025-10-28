@@ -47,55 +47,50 @@ class SAM2ONNXSession:
     
     def run_inference(
         self,
-        current_image: torch.Tensor,
-        points: torch.Tensor,
-        labels: torch.Tensor,
-        video_height: torch.Tensor,
-        video_width: torch.Tensor,
-    ) -> Tuple[torch.Tensor, ...]:
+        current_image: np.ndarray,
+        points: np.ndarray,
+        labels: np.ndarray,
+        video_height: float,
+        video_width: float,
+    ) -> Tuple[np.ndarray, ...]:
         """
         Run inference using the ONNX session.
         
         Args:
-            current_image: Current frame image (3, H, W)
-            points: Point coordinates (1, N, 2) - normalized to [0, 1]
-            labels: Point labels (1, N) - 1 for positive, 0 for negative
+            current_image: Current frame image (3, H, W) as numpy array
+            points: Point coordinates (1, N, 2) - normalized to [0, 1] as numpy array
+            labels: Point labels (1, N) - 1 for positive, 0 for negative as numpy array
             video_height: Video height (scalar)
             video_width: Video width (scalar)
             
         Returns:
-            Tuple of output tensors: (video_height, video_width, video_res_masks, 
+            Tuple of output numpy arrays: (video_height, video_width, video_res_masks, 
                                     pred_masks, maskmem_features, maskmem_pos_enc, 
                                     obj_ptr, object_score_logits)
         """
-        # Convert tensors to numpy arrays for ONNX Runtime
+        # Prepare inputs directly as numpy arrays for ONNX Runtime
         inputs = {
-            "current_image": current_image.detach().cpu().numpy(),
-            "points": points.detach().cpu().numpy(),
-            "labels": labels.detach().cpu().numpy(),
-            "video_height": video_height.detach().cpu().numpy().astype(np.float32),
-            "video_width": video_width.detach().cpu().numpy().astype(np.float32),
+            "current_image": current_image.astype(np.float64),  # DOUBLE
+            "points": points.astype(np.float32),  # FLOAT
+            "labels": labels.astype(np.int64),  # INT64
+            "video_height": np.array(video_height, dtype=np.float32),  # FLOAT
+            "video_width": np.array(video_width, dtype=np.float32),  # FLOAT
         }
         
         # Run inference
         outputs = self.session.run(self.output_names, inputs)
         
-        # Convert outputs back to tensors on the appropriate device
-        output_tensors = []
-        for i, output_name in enumerate(self.output_names):
-            tensor = torch.from_numpy(outputs[i]).to(self.device)
-            output_tensors.append(tensor)
-        
-        return tuple(output_tensors)
+        # Return outputs as numpy arrays (no conversion to tensors)
+        return tuple(outputs)
     
     def __call__(
         self,
-        current_image: torch.Tensor,
-        points: torch.Tensor,
-        labels: torch.Tensor,
-        video_height: torch.Tensor,
-        video_width: torch.Tensor,
-    ) -> Tuple[torch.Tensor, ...]:
+        current_image: np.ndarray,
+        points: np.ndarray,
+        labels: np.ndarray,
+        video_height: float,
+        video_width: float,
+    ) -> Tuple[np.ndarray, ...]:
         """Make the session callable."""
         return self.run_inference(
             current_image, points, labels, video_height, video_width
@@ -138,60 +133,55 @@ class SAM2PropagateONNXSession:
     
     def run_inference(
         self,
-        current_image: torch.Tensor,
-        prev_maskmem_features: torch.Tensor,
-        prev_maskmem_pos_enc: torch.Tensor,
-        prev_obj_ptr: torch.Tensor,
-        prev_object_score_logits: torch.Tensor,
-        video_height: torch.Tensor,
-        video_width: torch.Tensor,
-    ) -> Tuple[torch.Tensor, ...]:
+        current_image: np.ndarray,
+        prev_maskmem_features: np.ndarray,
+        prev_maskmem_pos_enc: np.ndarray,
+        prev_obj_ptr: np.ndarray,
+        prev_object_score_logits: np.ndarray,
+        video_height: float,
+        video_width: float,
+    ) -> Tuple[np.ndarray, ...]:
         """
         Run inference using the ONNX session.
         
         Args:
-            current_image: Current frame image (3, H, W)
-            prev_maskmem_features: Previous memory features (1, C, H, W)
-            prev_maskmem_pos_enc: Previous memory pos enc (1, C, H, W)
-            prev_obj_ptr: Previous object pointer (1, C)
-            prev_object_score_logits: Previous object scores (1, 1)
+            current_image: Current frame image (3, H, W) as numpy array
+            prev_maskmem_features: Previous memory features (1, C, H, W) as numpy array
+            prev_maskmem_pos_enc: Previous memory pos enc (1, C, H, W) as numpy array
+            prev_obj_ptr: Previous object pointer (1, C) as numpy array
+            prev_object_score_logits: Previous object scores (1, 1) as numpy array
             video_height: Video height (scalar)
             video_width: Video width (scalar)
             
         Returns:
-            Tuple of output tensors: (video_height, video_width, video_res_masks)
+            Tuple of output numpy arrays: (video_height, video_width, video_res_masks)
         """
-        # Convert tensors to numpy arrays for ONNX Runtime
+        # Prepare inputs directly as numpy arrays for ONNX Runtime
         inputs = {
-            "current_image": current_image.detach().cpu().numpy(),
-            "prev_maskmem_features": prev_maskmem_features.detach().cpu().numpy(),
-            "prev_maskmem_pos_enc": prev_maskmem_pos_enc.detach().cpu().numpy(),
-            "prev_obj_ptr": prev_obj_ptr.detach().cpu().numpy(),
-            "video_height": video_height.detach().cpu().numpy().astype(np.float32),
-            "video_width": video_width.detach().cpu().numpy().astype(np.float32),
+            "current_image": current_image.astype(np.float64),  # DOUBLE
+            "prev_maskmem_features": prev_maskmem_features.astype(np.float32),  # FLOAT
+            "prev_maskmem_pos_enc": prev_maskmem_pos_enc.astype(np.float32),  # FLOAT
+            "prev_obj_ptr": prev_obj_ptr.astype(np.float32),  # FLOAT
+            "video_height": np.array(video_height, dtype=np.float32),  # FLOAT
+            "video_width": np.array(video_width, dtype=np.float32),  # FLOAT
         }
         
         # Run inference
         outputs = self.session.run(self.output_names, inputs)
         
-        # Convert outputs back to tensors on the appropriate device
-        output_tensors = []
-        for i, output_name in enumerate(self.output_names):
-            tensor = torch.from_numpy(outputs[i]).to(self.device)
-            output_tensors.append(tensor)
-        
-        return tuple(output_tensors)
+        # Return outputs as numpy arrays (no conversion to tensors)
+        return tuple(outputs)
     
     def __call__(
         self,
-        current_image: torch.Tensor,
-        prev_maskmem_features: torch.Tensor,
-        prev_maskmem_pos_enc: torch.Tensor,
-        prev_obj_ptr: torch.Tensor,
-        prev_object_score_logits: torch.Tensor,
-        video_height: torch.Tensor,
-        video_width: torch.Tensor,
-    ) -> Tuple[torch.Tensor, ...]:
+        current_image: np.ndarray,
+        prev_maskmem_features: np.ndarray,
+        prev_maskmem_pos_enc: np.ndarray,
+        prev_obj_ptr: np.ndarray,
+        prev_object_score_logits: np.ndarray,
+        video_height: float,
+        video_width: float,
+    ) -> Tuple[np.ndarray, ...]:
         """Make the session callable."""
         return self.run_inference(
             current_image, prev_maskmem_features, prev_maskmem_pos_enc,
@@ -245,8 +235,8 @@ class SAM2PropagateONNXWrapper:
 
         # Run propagation for each frame
         for frame_idx in range(1, num_frames):
-            # Get current frame image
-            current_image = inference_state["images"][frame_idx].squeeze(0)  # (3, H, W)
+            # Get current frame image as numpy array
+            current_image = inference_state["images"][frame_idx].squeeze(0).cpu().numpy()  # (3, H, W)
             
             # Get memory features from previous frame
             prev_frame_idx = frame_idx - 1
@@ -259,20 +249,20 @@ class SAM2PropagateONNXWrapper:
                     break
             
             if prev_out is None:
-                # No previous frame data, use zeros
-                prev_maskmem_features = torch.zeros(1, 512, 64, device=current_image.device)
-                prev_maskmem_pos_enc = torch.zeros(1, 512, 64, device=current_image.device)
-                prev_obj_ptr = torch.zeros(1, 256, device=current_image.device)
-                prev_object_score_logits = torch.zeros(1, 1, device=current_image.device)
+                # No previous frame data, use zeros as numpy arrays
+                prev_maskmem_features = np.zeros((1, 512, 64), dtype=np.float32)
+                prev_maskmem_pos_enc = np.zeros((1, 512, 64), dtype=np.float32)
+                prev_obj_ptr = np.zeros((1, 256), dtype=np.float32)
+                prev_object_score_logits = np.zeros((1, 1), dtype=np.float32)
             else:
-                prev_maskmem_features = prev_out["maskmem_features"].to(current_image.device)
-                prev_maskmem_pos_enc = prev_out["maskmem_pos_enc"][0].to(current_image.device) if prev_out["maskmem_pos_enc"] else torch.zeros(1, 512, 64, device=current_image.device)
-                prev_obj_ptr = prev_out["obj_ptr"].to(current_image.device)
-                prev_object_score_logits = prev_out["object_score_logits"].to(current_image.device)
+                prev_maskmem_features = prev_out["maskmem_features"].cpu().numpy()
+                prev_maskmem_pos_enc = prev_out["maskmem_pos_enc"][0].cpu().numpy() if prev_out["maskmem_pos_enc"] else np.zeros((1, 512, 64), dtype=np.float32)
+                prev_obj_ptr = prev_out["obj_ptr"].cpu().numpy()
+                prev_object_score_logits = prev_out["object_score_logits"].cpu().numpy()
             
-            # Prepare video metadata tensors
-            video_height = torch.tensor(inference_state["video_height"], device=current_image.device)
-            video_width = torch.tensor(inference_state["video_width"], device=current_image.device)
+            # Prepare video metadata as scalars
+            video_height = inference_state["video_height"]
+            video_width = inference_state["video_width"]
             
             # Run ONNX inference
             outputs = self.onnx_session(
@@ -285,38 +275,13 @@ class SAM2PropagateONNXWrapper:
                 video_width=video_width,
             )
             
-            # Unpack outputs (simplified format)
+            # Unpack outputs (simplified format) - now numpy arrays
             (video_height_out, video_width_out, video_res_masks, prev_obj_ptr_out) = outputs
             
-            # # For propagation, we need to create dummy outputs for the missing components
-            # # since the simplified ONNX model only outputs video_res_masks
-            # pred_masks = video_res_masks  # Use video resolution masks as pred_masks
-            # maskmem_features = torch.zeros(1, 512, 64, device=current_image.device)
-            # maskmem_pos_enc = torch.zeros(1, 512, 64, device=current_image.device)
-            # obj_ptr = torch.zeros(1, 256, device=current_image.device)
-            # object_score_logits = torch.zeros(1, 1, device=current_image.device)
+            # Convert video_res_masks back to torch tensor for compatibility with existing code
+            video_res_masks_tensor = torch.from_numpy(video_res_masks)
             
-            # # Create consolidated output similar to original implementation
-            # storage_key = "non_cond_frame_outputs"  # Propagation frames are non-conditioning
-            # consolidated_out = {
-            #     "maskmem_features": maskmem_features,
-            #     "maskmem_pos_enc": [maskmem_pos_enc],  # Wrap in list for consistency
-            #     "pred_masks": pred_masks,
-            #     "obj_ptr": obj_ptr,
-            #     "object_score_logits": object_score_logits,
-            #     "pred_masks_video_res": video_res_masks,  # Add video resolution masks
-            # }
-            
-            # # Store in the main output_dict
-            # output_dict[storage_key][frame_idx] = consolidated_out
-            
-            # # Update consolidated frame indices
-            # inference_state["consolidated_frame_inds"][storage_key].add(frame_idx)
-            
-            # # Store per-object slices in output_dict_per_obj
-            # self._add_output_per_object(inference_state, frame_idx, consolidated_out, storage_key)
-            
-            yield frame_idx, obj_ids, video_res_masks
+            yield frame_idx, obj_ids, video_res_masks_tensor
     
     def _propagate_in_video_preflight(self, inference_state: Dict[str, Any]):
         """Prepare inference_state and consolidate temporary outputs before tracking."""
