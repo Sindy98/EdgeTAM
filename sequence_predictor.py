@@ -52,12 +52,24 @@ class SequentialPredictor:
         """
         self.device = device
         predictor = build_sam2_video_predictor(model_cfg, checkpoint_path, device=device)
-        self.predictor = SAM2TopLayerPredictor(predictor, fill_hole_area=predictor.fill_hole_area,
-                                               non_overlap_masks=predictor.non_overlap_masks,
-                                               clear_non_cond_mem_around_input=predictor.clear_non_cond_mem_around_input,
-                                                onnx_model_path="onnx_models/add_points_onnx.onnx",
-    use_onnx=True, 
-                                               )
+        self.predictor = SAM2TopLayerPredictor(
+            predictor, 
+            fill_hole_area=predictor.fill_hole_area,
+            non_overlap_masks=predictor.non_overlap_masks,
+            clear_non_cond_mem_around_input=predictor.clear_non_cond_mem_around_input,
+            onnx_model_path="onnx_models/add_points_onnx.onnx",
+            use_onnx=True,
+            onnx_propagate_model_path="onnx_models/propagate_onnx.onnx",
+            use_onnx_propagate=True,
+        )
+        
+        # Log ONNX configuration
+        print(f"✓ ONNX Add Points: {'Enabled' if self.predictor.use_onnx else 'Disabled'}")
+        print(f"✓ ONNX Propagate: {'Enabled' if self.predictor.use_onnx_propagate else 'Disabled'}")
+        if self.predictor.use_onnx:
+            print(f"  - Add Points ONNX model: {self.predictor.onnx_wrapper is not None}")
+        if self.predictor.use_onnx_propagate:
+            print(f"  - Propagate ONNX model: {self.predictor.onnx_propagate_wrapper is not None}")
         # replace_memory_attention_with_onnx(
         #     self.predictor,
         #     onnx_path="onnx_models/memory_attention.onnx",
@@ -221,6 +233,12 @@ class SequentialPredictor:
             
         if start_frame_idx is None:
             start_frame_idx = self.current_frame_idx
+            
+        # Log which method is being used for propagation
+        if self.predictor.use_onnx_propagate and self.predictor.onnx_propagate_wrapper is not None:
+            print(f"  Using ONNX propagation for frame {start_frame_idx}")
+        else:
+            print(f"  Using original model propagation for frame {start_frame_idx}")
             
         # Run propagation for just the next frame
         video_segments = {}

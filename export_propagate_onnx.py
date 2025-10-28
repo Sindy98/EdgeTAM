@@ -20,6 +20,9 @@ class PropagateONNXWrapper(nn.Module):
         self.image_size = predictor.image_size
         self.device = predictor.device
         
+        # Ensure all model components are on the same device
+        self.predictor = self.predictor.to(self.device)
+        
     def forward(self, 
                 # Current frame inputs
                 current_image: torch.Tensor,
@@ -33,115 +36,96 @@ class PropagateONNXWrapper(nn.Module):
                 # Video metadata
                 video_height: torch.Tensor,
                 video_width: torch.Tensor,
-               ):
+                ):
+        """
+        Forward pass for single frame propagation with memory.
+        """
+        with torch.no_grad():
+            # Ensure all inputs are on the same device
+            device = current_image.device
+            # current_image = current_image.to(device)
+            # prev_maskmem_features = prev_maskmem_features.to(device)
+            # prev_maskmem_pos_enc = prev_maskmem_pos_enc.to(device)
+            # prev_obj_ptr = prev_obj_ptr.to(device)
+            # prev_object_score_logits = prev_object_score_logits.to(device)
+            # video_height = video_height.to(device)
+            # video_width = video_width.to(device)
+            
+            output_dict = {
+                "cond_frame_outputs": {
+                    0: {
+                        "pred_masks": torch.zeros(1, 1, 64, 64, device=device),
+                        "maskmem_features": prev_maskmem_features,
+                        "maskmem_pos_enc": [prev_maskmem_pos_enc],
+                        "obj_ptr": prev_obj_ptr,
+                        "object_score_logits": prev_object_score_logits,
+                    }
+                },
+                "non_cond_frame_outputs": {}
+            }
+            
+            # Create a minimal inference state with 2 frames (required for frame_idx=1)
+            images_tensor = current_image.unsqueeze(0).to(device)  # (1, 3, H, W)
+            inference_state = {
+                "images": images_tensor,  # (2, 3, H, W) - indexed by frame_idx directly
+                "num_frames": 2,
+                "offload_video_to_cpu": False,
+                "offload_state_to_cpu": False,
+                "device": device,
+                "storage_device": device,
+                "video_height": int(video_height.item()),
+                "video_width": int(video_width.item()),
+                "tracking_has_started": True,
+                "frames_already_tracked": {0: {"reverse": False, "obj_ids": [0]}},
+                "constants": {},  # Add missing constants field
+                "cached_features": {},  # Add missing cached_features field
+            }
+            
+            # Run single frame inference for propagation
+            current_out, _ = self.predictor._run_single_frame_inference(
+                inference_state=inference_state,
+                output_dict=output_dict,
+                frame_idx=1,
+                batch_size=1,
+                is_init_cond_frame=False,  # This is propagation, not initial conditioning
+                point_inputs=None,
+                mask_inputs=None,
+                reverse=False,
+                run_mem_encoder=True,
+                prev_sam_mask_logits=None,
+            )
+            
+            # Process output
+            _, video_res_masks = self.predictor._get_orig_video_res_output(
+                inference_state, current_out["pred_masks"]
+            )
+            
+            return (
+                video_height,
+                video_width,
+                video_res_masks.detach().requires_grad_(False),
+                prev_obj_ptr.detach().requires_grad_(False)
+            )
 
-            # Create a minimal inference state for this frame
-        inference_state = self._create_inference_state(
-            current_image, video_height, video_width
-        )
-        
-        # Set up object tracking state
-        obj_id = 0
-        obj_idx = 0
-        inference_state["obj_id_to_idx"][obj_id] = obj_idx
-        inference_state["obj_idx_to_id"][obj_idx] = obj_id
-        inference_state["obj_ids"] = [obj_id]
-        
-        # Set up output structures
-        inference_state["output_dict_per_obj"][obj_idx] = {
-            "cond_frame_outputs": {},
-            "non_cond_frame_outputs": {},
-        }
-        inference_state["temp_output_dict_per_obj"][obj_idx] = {
-            "cond_frame_outputs": {},
-            "non_cond_frame_outputs": {},
-        }
-        
-        # Set up previous frame output (simulating memory from previous frames)
-        prev_frame_idx = 0
-        inference_state["output_dict_per_obj"][obj_idx]["cond_frame_outputs"][prev_frame_idx] = {
-            "pred_masks": torch.zeros(1, 1, 64, 64, device=current_image.device),
-            "maskmem_features": prev_maskmem_features.to(current_image.device),
-            "maskmem_pos_enc": [prev_maskmem_pos_enc.to(current_image.device)],
-            "obj_ptr": prev_obj_ptr.to(current_image.device),
-            "object_score_logits": prev_object_score_logits.to(current_image.device),
-        }
-    
-
-        inference_state["frames_already_tracked"][prev_frame_idx] = {
-            "reverse": False,
-            "obj_ids": [obj_id]
-        }
-        
-        # Run single frame inference for propagation
-        current_out, _ = self.predictor._run_single_frame_inference(
-            inference_state=inference_state,
-            output_dict=inference_state["output_dict_per_obj"][obj_idx],
-            frame_idx=1,
-            batch_size=1,
-            is_init_cond_frame=False,  # This is propagation, not initial conditioning
-            point_inputs=None,
-            mask_inputs=None,
-            reverse=False,
-            run_mem_encoder=True,
-            prev_sam_mask_logits=None,
-        )
-        
-        # Process output
-        obj_ids = [obj_id]
-        _, video_res_masks = self.predictor._get_orig_video_res_output(
-            inference_state, current_out["pred_masks"]
-        )
-        
-        return (
-            video_height,
-            video_width,
-            video_res_masks.detach().requires_grad_(False)
-        )
-
-    def _create_inference_state(self, image: torch.Tensor, video_height: int, video_width: int) -> Dict[str, Any]:
-        """Create a minimal inference state for the session."""
-        # Ensure image doesn't require gradients and is on the correct device
-        image = image.detach().requires_grad_(False).to(self.device)
-        image_copy = image.clone().detach().requires_grad_(False).to(self.device)
-        images_tensor = torch.stack([image_copy, image_copy]).to(self.device)
-        
-        inference_state = {
-            "images": images_tensor,
-            "num_frames": 2,  # Current frame + previous frame
-            "offload_video_to_cpu": False,
-            "offload_state_to_cpu": False,
-            "device": self.device,
-            "storage_device": self.device,
-            "point_inputs_per_obj": {},
-            "mask_inputs_per_obj": {},
-            "cached_features": {},
-            "constants": {},
-            "obj_id_to_idx": OrderedDict(),
-            "obj_idx_to_id": OrderedDict(),
-            "obj_ids": [],
-            "output_dict": {
-                "cond_frame_outputs": {},
-                "non_cond_frame_outputs": {},
-            },
-            "output_dict_per_obj": {},
-            "temp_output_dict_per_obj": {},
-            "consolidated_frame_inds": {
-                "cond_frame_outputs": set(),
-                "non_cond_frame_outputs": set(),
-            },
-            "video_height": int(video_height.item() if isinstance(video_height, torch.Tensor) else video_height),
-            "video_width": int(video_width.item() if isinstance(video_width, torch.Tensor) else video_width),
-            "tracking_has_started": True,  # We're in propagation mode
-            "frames_already_tracked": {},
-        }
-        return inference_state
 
 
 def export_propagate_onnx(model, out_dir: str, opset: int = 17) -> str:
     """Export the propagate_in_video session to ONNX."""
     # Create wrapper and ensure no gradients
     wrapper = PropagateONNXWrapper(model).eval()
+    
+    # Ensure model is on the correct device
+    device = next(model.parameters()).device
+    wrapper = wrapper.to(device)
+    
+    # Ensure all model parameters and buffers are on the same device
+    for name, param in wrapper.named_parameters():
+        if param.device != device:
+            param.data = param.data.to(device)
+    
+    for name, buffer in wrapper.named_buffers():
+        if buffer.device != device:
+            buffer.data = buffer.data.to(device)
     
     # Disable gradients for all parameters in the entire model hierarchy
     for param in wrapper.parameters():
@@ -163,17 +147,17 @@ def export_propagate_onnx(model, out_dir: str, opset: int = 17) -> str:
 
     
     # Current frame inputs (ensure no gradients)
-    current_image = torch.randn(3, image_size, image_size, dtype=torch.float64, device=model.device, requires_grad=False)
+    current_image = torch.randn(3, image_size, image_size, dtype=torch.float64, device=device, requires_grad=False)
     
     # Memory features from previous frame
-    prev_maskmem_features = torch.randn(1, 512, 64, dtype=torch.float32, device=model.device, requires_grad=False)
-    prev_maskmem_pos_enc = torch.randn(1, 512, 64, dtype=torch.float32, device=model.device, requires_grad=False)
-    prev_obj_ptr = torch.randn(1, 256, dtype=torch.float32, device=model.device, requires_grad=False)
-    prev_object_score_logits = torch.randn(1, 1, dtype=torch.float32, device=model.device, requires_grad=False)
+    prev_maskmem_features = torch.randn(1, 512, 64, dtype=torch.float32, device=device, requires_grad=False)
+    prev_maskmem_pos_enc = torch.randn(1, 512, 64, dtype=torch.float32, device=device, requires_grad=False)
+    prev_obj_ptr = torch.randn(1, 256, dtype=torch.float32, device=device, requires_grad=False)
+    prev_object_score_logits = torch.randn(1, 1, dtype=torch.float32, device=device, requires_grad=False)
     
     # Video metadata (ensure no gradients and int64 for ONNX compatibility)
-    video_height_tensor = torch.tensor(video_height, device=model.device, requires_grad=False)
-    video_width_tensor = torch.tensor(video_width, device=model.device, requires_grad=False)
+    video_height_tensor = torch.tensor(video_height, device=device, requires_grad=False)
+    video_width_tensor = torch.tensor(video_width, device=device, requires_grad=False)
 
     # Export to ONNX
     output_path = os.path.join(out_dir, "propagate_onnx.onnx")
@@ -187,27 +171,29 @@ def export_propagate_onnx(model, out_dir: str, opset: int = 17) -> str:
     wrapper.eval()
     torch.set_grad_enabled(False)
 
-    torch.onnx.export(
-        wrapper,
-        input_tuple,
-        output_path,
-        export_params=True,
-        opset_version=opset,
-        do_constant_folding=True,
-        input_names=[
-            "current_image", "prev_maskmem_features", "prev_maskmem_pos_enc",
-            "prev_obj_ptr", "prev_object_score_logits",
-            "video_height", "video_width"
-        ],
-        output_names=[
-            "video_height_ori", "video_width_ori", "video_res_masks"
-        ],
-        dynamic_axes={
-            "current_image": {0: "batch_size"},
-            "video_res_masks": {0: "batch_size", 1: "num_objects"}
-        },
-        verbose=False
-    )
+    # Force all operations to be on the same device
+    with torch.cuda.device(device) if device.type == 'cuda' else torch.cpu.device():
+        torch.onnx.export(
+            wrapper,
+            input_tuple,
+            output_path,
+            export_params=True,
+            opset_version=opset,
+            do_constant_folding=False,  # Disable constant folding to avoid device issues
+            input_names=[
+                "current_image", "prev_maskmem_features", "prev_maskmem_pos_enc",
+                "prev_obj_ptr", "prev_object_score_logits",
+                "video_height", "video_width"
+            ],
+            output_names=[
+                "video_height_ori", "video_width_ori", "video_res_masks", "prev_obj_ptr_out"
+            ],
+            dynamic_axes={
+                "current_image": {0: "batch_size"},
+                "video_res_masks": {0: "batch_size", 1: "num_objects"}
+            },
+            verbose=False
+        )
 
     return output_path
 
