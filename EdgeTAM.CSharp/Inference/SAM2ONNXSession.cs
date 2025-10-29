@@ -82,32 +82,72 @@ namespace EdgeTAM.CSharp.Inference
             return (videoHeightOut, videoWidthOut, videoResMasks, predMasks, maskmemFeatures, maskmemPosEnc, objPtr, objectScoreLogits);
         }
 
+        /// <summary>
+        /// Run inference with a pre-normalized image tensor.
+        /// This method accepts a tensor that has already been normalized with ImageNet normalization.
+        /// </summary>
+        public (float videoHeight, float videoWidth, Mat videoResMasks, Mat predMasks, Mat maskmemFeatures, Mat maskmemPosEnc, Mat objPtr, Mat objectScoreLogits) RunInferenceWithTensor(
+            DenseTensor<double> imageTensor,
+            float[][] points,
+            int[] labels,
+            float videoHeight,
+            float videoWidth)
+        {
+            var pointsTensor = ConvertPointsToTensor(points);
+            var labelsTensor = ConvertLabelsToTensor(labels);
+            var videoHeightTensor = new DenseTensor<float>(new[] { videoHeight }, new[] { 1 });
+            var videoWidthTensor = new DenseTensor<float>(new[] { videoWidth }, new[] { 1 });
+
+            // Prepare inputs
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("current_image", imageTensor),
+                NamedOnnxValue.CreateFromTensor("points", pointsTensor),
+                NamedOnnxValue.CreateFromTensor("labels", labelsTensor),
+                NamedOnnxValue.CreateFromTensor("video_height", videoHeightTensor),
+                NamedOnnxValue.CreateFromTensor("video_width", videoWidthTensor)
+            };
+
+            // Run inference
+            using var results = _session.Run(inputs);
+            
+            var videoHeightOut = results.First(r => r.Name == "video_height_ori").AsTensor<float>().ToArray()[0];
+            var videoWidthOut = results.First(r => r.Name == "video_width_ori").AsTensor<float>().ToArray()[0];
+            var videoResMasks = ConvertTensorToMat(results.First(r => r.Name == "video_res_masks").AsTensor<float>());
+            var predMasks = ConvertTensorToMat(results.First(r => r.Name == "pred_masks").AsTensor<float>());
+            var maskmemFeatures = ConvertTensorToMat(results.First(r => r.Name == "maskmem_features").AsTensor<float>());
+            var maskmemPosEnc = ConvertTensorToMat(results.First(r => r.Name == "maskmem_pos_enc").AsTensor<float>());
+            var objPtr = ConvertTensorToMat(results.First(r => r.Name == "obj_ptr").AsTensor<float>());
+            var objectScoreLogits = ConvertTensorToMat(results.First(r => r.Name == "object_score_logits").AsTensor<float>());
+
+            return (videoHeightOut, videoWidthOut, videoResMasks, predMasks, maskmemFeatures, maskmemPosEnc, objPtr, objectScoreLogits);
+        }
+
         private DenseTensor<double> ConvertMatToTensor(Mat image)
         {
-            // Convert Mat to tensor format (3, H, W) - channels=3
-            // The image is in CHW format: width=1024, height=3072 (3*1024), channels=1
             var width = image.Width;  // 1024
-            var totalHeight = image.Height;  // 3072
-            var height = totalHeight / 3;  // 1024
+            var height = image.Height;  // 1024
             var channels = 3;
+
+            Console.WriteLine($"DEBUG: Image dimensions: {width}x{height}, Channels: {channels}, Height per channel: {height}");
             
-            Console.WriteLine($"DEBUG: Image dimensions: {width}x{totalHeight}, Channels: {channels}, Height per channel: {height}");
-            
-            var tensor = new DenseTensor<double>(new[] { 3, height, width });
-            
+            var tensor = new DenseTensor<double>(new[] { channels, height, width });
+
             // Get the image data
-            var imageData = new float[width * totalHeight];
+            var imageData = new byte[width * height * channels];
             image.GetArray(out imageData);
-            
-            // Extract each channel from the CHW format
-            for (int c = 0; c < 3; c++)
+
+            // Convert BGR to RGB and fill tensor in CHW format
+            for (int c = 0; c < channels; c++)
             {
                 for (int h = 0; h < height; h++)
                 {
                     for (int w = 0; w < width; w++)
                     {
-                        var sourceIndex = (c * height + h) * width + w;
-                        tensor[c, h, w] = (double)imageData[sourceIndex];
+                        // OpenCV uses BGR format, so we need to swap B and R channels
+                        int bgrChannel = (c == 0) ? 2 : (c == 2) ? 0 : 1; // B->R, G->G, R->B
+                        var sourceIndex = (h * width + w) * channels + bgrChannel;
+                        tensor[c, h, w] = (double)imageData[sourceIndex] / 255.0; // Normalize to [0,1]
                     }
                 }
             }
@@ -174,24 +214,10 @@ namespace EdgeTAM.CSharp.Inference
                 var width = dimensions[3];
                 var batchChannelData = new float[height * width];
                 Array.Copy(data, 0, batchChannelData, 0, height * width);
-                
-                // Apply sigmoid to convert logits to probabilities
-                for (int i = 0; i < batchChannelData.Length; i++)
-                {
-                    batchChannelData[i] = 1.0f / (1.0f + (float)Math.Exp(-batchChannelData[i]));
-                }
-                
-                Console.WriteLine($"DEBUG: After sigmoid - min={batchChannelData.Min()}, max={batchChannelData.Max()}, >0.5 count={batchChannelData.Count(x => x > 0.5f)}");
-                
-                // Create Mat with CV_32F to preserve precision
+
+
                 var result = new Mat(height, width, MatType.CV_32F, batchChannelData);
                 Console.WriteLine($"DEBUG: Created Mat with type: {result.Type()}");
-                
-                // Verify the data is preserved
-                var verifyData = new float[height * width];
-                result.GetArray(out verifyData);
-                Console.WriteLine($"DEBUG: Verify data - min={verifyData.Min()}, max={verifyData.Max()}, >0.5 count={verifyData.Count(x => x > 0.5f)}");
-                
                 return result;
             }
             

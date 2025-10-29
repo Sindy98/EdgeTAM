@@ -103,98 +103,98 @@ namespace EdgeTAM.CSharp
             // Save first frame with points
             SaveFrameWithPoints(firstFramePath, clicks, resultDir, 0);
 
-            Console.WriteLine($"Selected {clicks.Count} points. Starting sequential processing...");
-            var averageTime = 0.0;
-            var frames = 0;
+            // Console.WriteLine($"Selected {clicks.Count} points. Starting sequential processing...");
+            // var averageTime = 0.0;
+            // var frames = 0;
 
-            // Process frames sequentially
-            for (int i = 1; i < frameFiles.Length; i++)
-            {
-                var framePath = frameFiles[i];
-                Console.WriteLine($"Processing frame {i}: {Path.GetFileName(framePath)}");
+            // // Process frames sequentially
+            // for (int i = 1; i < frameFiles.Length; i++)
+            // {
+            //     var framePath = frameFiles[i];
+            //     Console.WriteLine($"Processing frame {i}: {Path.GetFileName(framePath)}");
 
-                // Add the new frame
-                var frameIdx = predictor.AddFrame(framePath);
-                var startTime = DateTime.Now;
+            //     // Add the new frame
+            //     var frameIdx = predictor.AddFrame(framePath);
+            //     var startTime = DateTime.Now;
 
-                // Propagate tracking to the new frame
-                var videoSegments = predictor.PropagateToNextFrame(frameIdx - 1);
+            //     // Propagate tracking to the new frame
+            //     var videoSegments = predictor.PropagateToNextFrame(frameIdx - 1);
 
-                // Collect all masks for this frame
-                if (videoSegments.ContainsKey(frameIdx))
-                {
-                    frames++;
-                    var combinedMask = new Mat(predictor.VideoHeight, predictor.VideoWidth, MatType.CV_8UC1, Scalar.All(0));
-                    foreach (var kvp in videoSegments[frameIdx])
-                    {
-                        var mask = kvp.Value.Clone();
+            //     // Collect all masks for this frame
+            //     if (videoSegments.ContainsKey(frameIdx))
+            //     {
+            //         frames++;
+            //         var combinedMask = new Mat(predictor.VideoHeight, predictor.VideoWidth, MatType.CV_8UC1, Scalar.All(0));
+            //         foreach (var kvp in videoSegments[frameIdx])
+            //         {
+            //             var mask = kvp.Value.Clone();
                         
-                        // Convert probability mask to binary mask (threshold at 0.5)
-                        var binaryMask = new Mat();
+            //             // Convert probability mask to binary mask (threshold at 0.5)
+            //             var binaryMask = new Mat();
                         
-                        // Debug: Check mask values before thresholding
-                        Console.WriteLine($"DEBUG: Mask type: {mask.Type()}, size: {mask.Width}x{mask.Height}");
-                        if (mask.Type() == MatType.CV_32F)
-                        {
-                            var maskData = new float[mask.Width * mask.Height];
-                            mask.GetArray(out maskData);
-                            Console.WriteLine($"DEBUG: Before thresholding (float) - min={maskData.Min()}, max={maskData.Max()}, >0.5 count={maskData.Count(x => x > 0.5f)}");
-                        }
-                        else if (mask.Type() == MatType.CV_8UC1)
-                        {
-                            var maskData = new byte[mask.Width * mask.Height];
-                            mask.GetArray(out maskData);
-                            Console.WriteLine($"DEBUG: Before thresholding (byte) - min={maskData.Min()}, max={maskData.Max()}, >127 count={maskData.Count(x => x > 127)}");
-                        }
+            //             // Debug: Check mask values before thresholding
+            //             Console.WriteLine($"DEBUG: Mask type: {mask.Type()}, size: {mask.Width}x{mask.Height}");
+            //             if (mask.Type() == MatType.CV_32F)
+            //             {
+            //                 var maskData = new float[mask.Width * mask.Height];
+            //                 mask.GetArray(out maskData);
+            //                 Console.WriteLine($"DEBUG: Before thresholding (float) - min={maskData.Min()}, max={maskData.Max()}, >0.5 count={maskData.Count(x => x > 0.5f)}");
+            //             }
+            //             else if (mask.Type() == MatType.CV_8UC1)
+            //             {
+            //                 var maskData = new byte[mask.Width * mask.Height];
+            //                 mask.GetArray(out maskData);
+            //                 Console.WriteLine($"DEBUG: Before thresholding (byte) - min={maskData.Min()}, max={maskData.Max()}, >127 count={maskData.Count(x => x > 127)}");
+            //             }
                         
-                        // Convert CV_8UC1 back to CV_32F if needed, or use appropriate threshold
-                        if (mask.Type() == MatType.CV_8UC1)
-                        {
-                            // For CV_8UC1, threshold at 127 (middle of 0-255 range)
-                            Cv2.Threshold(mask, binaryMask, 127, 255, ThresholdTypes.Binary);
-                        }
-                        else
-                        {
-                            // For CV_32F, threshold at 0.5
-                            Cv2.Threshold(mask, binaryMask, 0.5, 255, ThresholdTypes.Binary);
-                        }
+            //             // Convert CV_8UC1 back to CV_32F if needed, or use appropriate threshold
+            //             if (mask.Type() == MatType.CV_8UC1)
+            //             {
+            //                 // For CV_8UC1, threshold at 127 (middle of 0-255 range)
+            //                 Cv2.Threshold(mask, binaryMask, 127, 255, ThresholdTypes.Binary);
+            //             }
+            //             else
+            //             {
+            //                 // For CV_32F, threshold at 0.5
+            //                 Cv2.Threshold(mask, binaryMask, 0.5, 255, ThresholdTypes.Binary);
+            //             }
                         
-                        // Debug: Check binary mask after thresholding
-                        var binaryData = new byte[binaryMask.Width * binaryMask.Height];
-                        binaryMask.GetArray(out binaryData);
-                        Console.WriteLine($"DEBUG: After thresholding - min={binaryData.Min()}, max={binaryData.Max()}, >0 count={binaryData.Count(x => x > 0)}");
+            //             // Debug: Check binary mask after thresholding
+            //             var binaryData = new byte[binaryMask.Width * binaryMask.Height];
+            //             binaryMask.GetArray(out binaryData);
+            //             Console.WriteLine($"DEBUG: After thresholding - min={binaryData.Min()}, max={binaryData.Max()}, >0 count={binaryData.Count(x => x > 0)}");
                         
-                        // Ensure mask is the same size and type as combinedMask
-                        if (binaryMask.Width != combinedMask.Width || binaryMask.Height != combinedMask.Height)
-                        {
-                            Cv2.Resize(binaryMask, binaryMask, new OpenCvSharp.Size(combinedMask.Width, combinedMask.Height));
-                        }
+            //             // Ensure mask is the same size and type as combinedMask
+            //             if (binaryMask.Width != combinedMask.Width || binaryMask.Height != combinedMask.Height)
+            //             {
+            //                 Cv2.Resize(binaryMask, binaryMask, new OpenCvSharp.Size(combinedMask.Width, combinedMask.Height));
+            //             }
                         
-                        if (binaryMask.Type() != combinedMask.Type())
-                        {
-                            binaryMask.ConvertTo(binaryMask, combinedMask.Type());
-                        }
+            //             if (binaryMask.Type() != combinedMask.Type())
+            //             {
+            //                 binaryMask.ConvertTo(binaryMask, combinedMask.Type());
+            //             }
                         
-                        Cv2.BitwiseOr(combinedMask, binaryMask, combinedMask);
-                    }
+            //             Cv2.BitwiseOr(combinedMask, binaryMask, combinedMask);
+            //         }
 
-                    var usedTime = (DateTime.Now - startTime).TotalSeconds;
-                    averageTime += usedTime;
-                    Console.WriteLine($"Frame {i} processed in {usedTime:F6}s, average time: {averageTime / frames:F6}s");
+            //         var usedTime = (DateTime.Now - startTime).TotalSeconds;
+            //         averageTime += usedTime;
+            //         Console.WriteLine($"Frame {i} processed in {usedTime:F6}s, average time: {averageTime / frames:F6}s");
 
-                    // Process mask (dilation for better visualization)
-                    var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new OpenCvSharp.Size(5, 5));
-                    var maskDilated = new Mat();
-                    Cv2.Dilate(combinedMask, maskDilated, kernel, iterations: 1);
+            //         // Process mask (dilation for better visualization)
+            //         var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new OpenCvSharp.Size(5, 5));
+            //         var maskDilated = new Mat();
+            //         Cv2.Dilate(combinedMask, maskDilated, kernel, iterations: 1);
                     
-                    // Log mask statistics
-                    var maskPixels = Cv2.CountNonZero(maskDilated);
-                    Console.WriteLine($"  Mask pixels: {maskPixels}, Frame size: {predictor.VideoWidth}x{predictor.VideoHeight}");
+            //         // Log mask statistics
+            //         var maskPixels = Cv2.CountNonZero(maskDilated);
+            //         Console.WriteLine($"  Mask pixels: {maskPixels}, Frame size: {predictor.VideoWidth}x{predictor.VideoHeight}");
                     
-                    // Save frame with mask overlay
-                    SaveFrameWithMask(framePath, maskDilated, resultDir, i);
-                }
-            }
+            //         // Save frame with mask overlay
+            //         SaveFrameWithMask(framePath, maskDilated, resultDir, i);
+            //     }
+            // }
 
             Console.WriteLine($"Sequential processing complete! Results saved to: {resultDir}");
         }

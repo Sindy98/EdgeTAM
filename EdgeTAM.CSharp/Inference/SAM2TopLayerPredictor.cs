@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using OpenCvSharp;
 using EdgeTAM.CSharp.Models;
+using EdgeTAM.CSharp.Utils;
+using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace EdgeTAM.CSharp.Inference
 {
@@ -58,16 +60,16 @@ namespace EdgeTAM.CSharp.Inference
                 throw new ArgumentException("Points and labels must be provided");
             }
 
-            // Get current frame image
-            var currentImage = GetCurrentFrameImage(inferenceState, frameIdx);
+            // Get current frame image as normalized tensor
+            var currentImageTensor = GetCurrentFrameImageTensor(inferenceState, frameIdx);
             
             // Normalize coordinates if needed
             var normalizedPoints = normalizeCoords ? NormalizePoints(points, inferenceState.VideoWidth, inferenceState.VideoHeight) : points;
             
             // Run ONNX inference
             var (videoHeight, videoWidth, videoResMasks, predMasks, maskmemFeatures, maskmemPosEnc, objPtr, objectScoreLogits) = 
-                _onnxSession.RunInference(
-                    currentImage,
+                _onnxSession.RunInferenceWithTensor(
+                    currentImageTensor,
                     normalizedPoints,
                     labels,
                     inferenceState.VideoHeight,
@@ -103,8 +105,8 @@ namespace EdgeTAM.CSharp.Inference
             // Run propagation for each frame
             for (int frameIdx = 1; frameIdx < numFrames; frameIdx++)
             {
-                // Get current frame image
-                var currentImage = GetCurrentFrameImage(inferenceState, frameIdx);
+                // Get current frame image as normalized tensor
+                var currentImageTensor = GetCurrentFrameImageTensor(inferenceState, frameIdx);
                 
                 // Get memory features from previous frame
                 var prevFrameIdx = frameIdx - 1;
@@ -129,8 +131,8 @@ namespace EdgeTAM.CSharp.Inference
                 }
 
                 // Run ONNX inference
-                var (videoHeightOut, videoWidthOut, videoResMasks) = _onnxPropagateSession.RunInference(
-                    currentImage,
+                var (videoHeightOut, videoWidthOut, videoResMasks) = _onnxPropagateSession.RunInferenceWithTensor(
+                    currentImageTensor,
                     prevMaskmemFeatures,
                     prevMaskmemPosEnc,
                     prevObjPtr,
@@ -147,6 +149,99 @@ namespace EdgeTAM.CSharp.Inference
             // For now, we only have one frame stored in Images
             // The images tensor is in CHW format: width=1024, height=3072 (3*1024), channels=1
             return inferenceState.Images;
+        }
+
+        /// <summary>
+        /// Gets the current frame image as a normalized tensor ready for ONNX inference.
+        /// This method applies proper ImageNet normalization to match the Python implementation.
+        /// </summary>
+        /// <param name="inferenceState">The current inference state</param>
+        /// <param name="frameIdx">The frame index</param>
+        /// <returns>A normalized image tensor in CHW format</returns>
+        public DenseTensor<double> GetCurrentFrameImageTensor(InferenceState inferenceState, int frameIdx)
+        {
+            var currentImage = GetCurrentFrameImage(inferenceState, frameIdx);
+            return ConvertMatToNormalizedTensor(currentImage);
+        }
+
+        /// <summary>
+        /// Gets a normalized image tensor directly from an image path.
+        /// This is a convenience method for getting a properly normalized tensor from a file.
+        /// </summary>
+        /// <param name="imagePath">Path to the image file</param>
+        /// <param name="imageSize">Target image size (default: 1024)</param>
+        /// <returns>A normalized image tensor in CHW format</returns>
+        public DenseTensor<double> GetImageTensorFromPath(string imagePath, int imageSize = 1024)
+        {
+            var (image, _, _) = ImageProcessor.GetImage(imagePath, imageSize);
+            return ConvertMatToNormalizedTensor(image);
+        }
+
+        /// <summary>
+        /// Converts a Mat image to a normalized tensor with ImageNet normalization.
+        /// This ensures consistency with the Python implementation.
+        /// The input image is expected to be in RGB format and normalized to [0,1] range.
+        /// </summary>
+        /// <param name="image">The input image as OpenCV Mat (RGB, [0,1] range)</param>
+        /// <returns>A normalized tensor in CHW format</returns>
+        private DenseTensor<double> ConvertMatToNormalizedTensor(Mat image)
+        {
+            var width = image.Width;  // 1024
+            var height = image.Height;  // 1024
+            var channels = 3;
+
+            Console.WriteLine($"DEBUG: Converting image to normalized tensor - dimensions: {width}x{height}, Channels: {channels}");
+            Console.WriteLine($"DEBUG: Mat type: {image.Type()}, Total elements: {image.Total()}");
+            
+            var tensor = new DenseTensor<double>(new[] { channels, height, width });
+
+            // ImageNet normalization constants
+            var imageMean = new double[] { 0.485, 0.456, 0.406 };
+            var imageStd = new double[] { 0.229, 0.224, 0.225 };
+
+            
+            // Get the image data (already in RGB format and [0,1] range)
+            var imageData = new float[width * height * channels];
+            
+            // Extract image data and apply ImageNet normalization in one pass
+            image.GetArray(out Vec3b[] pixelData);
+
+            for (int c = 0; c < channels; c++)
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    for (int x = 0; x < width; x++)
+                    {
+                        var pixel = pixelData[y * width + x];
+                        var normalizedValue = (pixel[c] / 255.0 - imageMean[c]) / imageStd[c];
+                        tensor[c, y, x] = normalizedValue;
+                    }
+                }
+            }
+            
+            Console.WriteLine($"DEBUG: Normalized tensor range: min={GetTensorMin(tensor)}, max={GetTensorMax(tensor)}");
+            
+            return tensor;
+        }
+
+        private double GetTensorMin(DenseTensor<double> tensor)
+        {
+            double min = double.MaxValue;
+            foreach (var value in tensor)
+            {
+                if (value < min) min = value;
+            }
+            return min;
+        }
+
+        private double GetTensorMax(DenseTensor<double> tensor)
+        {
+            double max = double.MinValue;
+            foreach (var value in tensor)
+            {
+                if (value > max) max = value;
+            }
+            return max;
         }
 
         private float[][] NormalizePoints(float[][] points, int videoWidth, int videoHeight)

@@ -30,29 +30,9 @@ namespace EdgeTAM.CSharp.Utils
             var resized = new Mat();
             Cv2.Resize(imgRgb, resized, new OpenCvSharp.Size(imageSize, imageSize));
 
-            // Convert to float and normalize to [0, 1]
-            var normalized = new Mat();
-            resized.ConvertTo(normalized, MatType.CV_32F, 1.0 / 255.0);
+           
 
-            // Convert from HWC to CHW format
-            var channels = Cv2.Split(normalized);
-            
-            // Create CHW format by stacking channels vertically
-            var chwImage = new Mat();
-            Cv2.VConcat(channels, chwImage);
-            
-            // Debug: Check dimensions after CHW conversion
-            Console.WriteLine($"DEBUG: After CHW conversion - Width: {chwImage.Width}, Height: {chwImage.Height}, Channels: {chwImage.Channels()}");
-
-            // Apply ImageNet normalization
-            var mean = new Scalar(ImageMean[0], ImageMean[1], ImageMean[2]);
-            var std = new Scalar(ImageStd[0], ImageStd[1], ImageStd[2]);
-            
-            var normalizedImage = new Mat();
-            Cv2.Subtract(chwImage, mean, normalizedImage);
-            Cv2.Divide(normalizedImage, std, normalizedImage);
-
-            return (normalizedImage, height, width);
+            return (resized, height, width);
         }
 
         public static Mat DenormalizeImage(Mat normalizedImage)
