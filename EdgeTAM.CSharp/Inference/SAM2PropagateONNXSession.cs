@@ -52,10 +52,10 @@ namespace EdgeTAM.CSharp.Inference
             float videoWidth)
         {
             // Convert Mats to tensor format
-            var imageTensor = ConvertMatToTensor(currentImage);
-            var maskmemFeaturesTensor = ConvertMatToTensor(prevMaskmemFeatures);
+            var imageTensor = ConvertMatToDoubleTensor(currentImage); // current_image needs double
+            var maskmemFeaturesTensor = ConvertMatToTensor(prevMaskmemFeatures); // others need float
             var maskmemPosEncTensor = ConvertMatToTensor(prevMaskmemPosEnc);
-            var objPtrTensor = ConvertMatToTensor(prevObjPtr);
+            var objPtrTensor = ConvertMatTo2DTensor(prevObjPtr);
             var videoHeightTensor = new DenseTensor<float>(new[] { videoHeight }, new[] { 1 });
             var videoWidthTensor = new DenseTensor<float>(new[] { videoWidth }, new[] { 1 });
 
@@ -73,17 +73,69 @@ namespace EdgeTAM.CSharp.Inference
             // Run inference
             using var results = _session.Run(inputs);
             
-            // Extract outputs
-            var videoHeightOut = results.First(r => r.Name == "video_height").AsTensor<float>().ToArray()[0];
-            var videoWidthOut = results.First(r => r.Name == "video_width").AsTensor<float>().ToArray()[0];
+            
+            var videoHeightOut = results.First(r => r.Name == "video_height_ori").AsTensor<float>().ToArray()[0];
+            var videoWidthOut = results.First(r => r.Name == "video_width_ori").AsTensor<float>().ToArray()[0];
             var videoResMasks = ConvertTensorToMat(results.First(r => r.Name == "video_res_masks").AsTensor<float>());
 
             return (videoHeightOut, videoWidthOut, videoResMasks);
         }
 
+        private DenseTensor<double> ConvertMatToDoubleTensor(Mat image)
+        {
+            // Convert Mat to tensor format (3, height, width) for current_image
+            // The image is in CHW format: width=1024, height=3072 (3*1024), channels=1
+            var width = image.Width;  // 1024
+            var totalHeight = image.Height;  // 3072
+            var height = totalHeight / 3;  // 1024
+            var channels = 3;
+            
+            var tensor = new DenseTensor<double>(new[] { 3, height, width });
+            
+            // Get the image data
+            var imageData = new float[width * totalHeight];
+            image.GetArray(out imageData);
+            
+            // Extract each channel from the CHW format
+            for (int c = 0; c < 3; c++)
+            {
+                for (int h = 0; h < height; h++)
+                {
+                    for (int w = 0; w < width; w++)
+                    {
+                        var sourceIndex = (c * height + h) * width + w;
+                        tensor[c, h, w] = (double)imageData[sourceIndex];
+                    }
+                }
+            }
+            
+            return tensor;
+        }
+
+        private DenseTensor<float> ConvertMatTo2DTensor(Mat image)
+        {
+            // Convert Mat to 2D tensor format (height, width)
+            var height = image.Height;
+            var width = image.Width;
+            
+            var tensor = new DenseTensor<float>(new[] { height, width });
+            var data = new float[height * width];
+            image.GetArray(out data);
+            
+            for (int h = 0; h < height; h++)
+            {
+                for (int w = 0; w < width; w++)
+                {
+                    tensor[h, w] = data[h * width + w];
+                }
+            }
+            
+            return tensor;
+        }
+
         private DenseTensor<float> ConvertMatToTensor(Mat image)
         {
-            // Convert Mat to tensor format
+            // Convert Mat to tensor format (channels, height, width)
             var channels = Cv2.Split(image);
             var height = image.Height;
             var width = image.Width;
@@ -134,25 +186,40 @@ namespace EdgeTAM.CSharp.Inference
             var dimensions = tensor.Dimensions.ToArray();
             var data = tensor.ToArray();
             
+            Console.WriteLine($"DEBUG: Converting tensor with dimensions: [{string.Join(", ", dimensions)}]");
+            Console.WriteLine($"DEBUG: Data range: min={data.Min()}, max={data.Max()}, non-zero count={data.Count(x => x != 0)}");
+            
             if (dimensions.Length == 2)
             {
                 return new Mat(dimensions[0], dimensions[1], MatType.CV_32F, data);
             }
             else if (dimensions.Length == 3)
             {
-                // Reshape to 2D
-                var totalElements = dimensions[0] * dimensions[1] * dimensions[2];
-                var reshapedData = new float[totalElements];
-                Array.Copy(data, reshapedData, totalElements);
-                return new Mat(dimensions[0] * dimensions[1], dimensions[2], MatType.CV_32F, reshapedData);
+                // For 3D tensors, assume (batch, height, width) and take first batch
+                var height = dimensions[1];
+                var width = dimensions[2];
+                var batchData = new float[height * width];
+                Array.Copy(data, 0, batchData, 0, height * width);
+                return new Mat(height, width, MatType.CV_32F, batchData);
             }
             else if (dimensions.Length == 4)
             {
-                // Reshape to 2D
-                var totalElements = dimensions[0] * dimensions[1] * dimensions[2] * dimensions[3];
-                var reshapedData = new float[totalElements];
-                Array.Copy(data, reshapedData, totalElements);
-                return new Mat(dimensions[0] * dimensions[1], dimensions[2] * dimensions[3], MatType.CV_32F, reshapedData);
+                // For 4D tensors, assume (batch, channels, height, width) and take first batch, first channel
+                var channels = dimensions[1];
+                var height = dimensions[2];
+                var width = dimensions[3];
+                var batchChannelData = new float[height * width];
+                Array.Copy(data, 0, batchChannelData, 0, height * width);
+                
+                // Apply sigmoid to convert logits to probabilities
+                for (int i = 0; i < batchChannelData.Length; i++)
+                {
+                    batchChannelData[i] = 1.0f / (1.0f + (float)Math.Exp(-batchChannelData[i]));
+                }
+                
+                Console.WriteLine($"DEBUG: After sigmoid - min={batchChannelData.Min()}, max={batchChannelData.Max()}, >0.5 count={batchChannelData.Count(x => x > 0.5f)}");
+                
+                return new Mat(height, width, MatType.CV_32F, batchChannelData);
             }
             
             throw new NotSupportedException($"Unsupported tensor dimensions: {string.Join(", ", dimensions)}");

@@ -36,8 +36,13 @@ namespace EdgeTAM.CSharp.Utils
 
             // Convert from HWC to CHW format
             var channels = Cv2.Split(normalized);
+            
+            // Create CHW format by stacking channels vertically
             var chwImage = new Mat();
-            Cv2.Merge(channels, chwImage);
+            Cv2.VConcat(channels, chwImage);
+            
+            // Debug: Check dimensions after CHW conversion
+            Console.WriteLine($"DEBUG: After CHW conversion - Width: {chwImage.Width}, Height: {chwImage.Height}, Channels: {chwImage.Channels()}");
 
             // Apply ImageNet normalization
             var mean = new Scalar(ImageMean[0], ImageMean[1], ImageMean[2]);

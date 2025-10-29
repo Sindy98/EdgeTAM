@@ -144,10 +144,9 @@ namespace EdgeTAM.CSharp.Inference
 
         private Mat GetCurrentFrameImage(InferenceState inferenceState, int frameIdx)
         {
-            // Extract the specific frame from the images tensor
-            // This is a simplified implementation - in practice you'd need to handle the tensor properly
-            var frame = inferenceState.Images.Row(frameIdx);
-            return frame.Reshape(1, new[] { 3, ImageSize, ImageSize });
+            // For now, we only have one frame stored in Images
+            // The images tensor is in CHW format: width=1024, height=3072 (3*1024), channels=1
+            return inferenceState.Images;
         }
 
         private float[][] NormalizePoints(float[][] points, int videoWidth, int videoHeight)

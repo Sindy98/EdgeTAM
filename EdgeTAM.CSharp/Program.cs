@@ -15,11 +15,7 @@ namespace EdgeTAM.CSharp
     {
         static async Task Main(string[] args)
         {
-            // For now, run simple test instead of full video processing
-            SimpleTest.RunTest();
-            
-            // Uncomment below to run full video processing
-            /*
+            // Run full video processing with correct data types
             await Parser.Default.ParseArguments<CommandLineOptions>(args)
                 .WithParsedAsync(async options =>
                 {
@@ -33,11 +29,17 @@ namespace EdgeTAM.CSharp
                         Console.WriteLine($"Stack trace: {ex.StackTrace}");
                     }
                 });
-            */
         }
 
         static async Task RunSequentialPrediction(CommandLineOptions options)
         {
+            // Set up OpenCV library path
+            var opencvPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "runtimes", "linux-x64", "native");
+            var currentLdPath = Environment.GetEnvironmentVariable("LD_LIBRARY_PATH") ?? "";
+            var newLdPath = opencvPath + ":" + currentLdPath;
+            Environment.SetEnvironmentVariable("LD_LIBRARY_PATH", newLdPath);
+            Console.WriteLine($"Set LD_LIBRARY_PATH to: {opencvPath}");
+            
             // Set up device
             var device = DeviceHelper.SetupDevice();
             Console.WriteLine($"Using device: {device}");
@@ -52,6 +54,15 @@ namespace EdgeTAM.CSharp
                 Console.WriteLine("Please provide a valid video directory with image files.");
                 return;
             }
+
+            // Create result directory
+            var resultDir = Path.Combine(options.VideoDir, "result");
+            if (Directory.Exists(resultDir))
+            {
+                Directory.Delete(resultDir, true);
+            }
+            Directory.CreateDirectory(resultDir);
+            Console.WriteLine($"Created result directory: {resultDir}");
 
             // Get list of frame files
             var frameFiles = Directory.GetFiles(options.VideoDir, "*.jpg")
@@ -73,59 +84,26 @@ namespace EdgeTAM.CSharp
             var initInfo = predictor.InitWithFirstFrame(firstFramePath);
             Console.WriteLine($"Initialized: {initInfo}");
 
-            // Interactive point selection on first frame
-            var clicks = new List<Point2D>();
-            var windowName = "Click to add positive points (ESC to continue)";
-            var imgDisplay = Cv2.ImRead(firstFramePath);
-            var imgDisplayRgb = imgDisplay.CvtColor(ColorConversionCodes.BGR2RGB);
-
-            // Create a copy for display
-            var displayImage = imgDisplayRgb.Clone();
-
-            // Mouse callback for point selection
-            Cv2.SetMouseCallback(windowName, (MouseEventTypes eventType, int x, int y, MouseEventFlags flags, IntPtr userData) =>
+            // For headless operation, use predefined points instead of interactive selection
+            Console.WriteLine("Running in headless mode - using predefined points for demonstration.");
+            var clicks = new List<Point2D>
             {
-                if (eventType == MouseEventTypes.LButtonDown)
-                {
-                    Console.WriteLine($"Mouse clicked at: ({x}, {y})");
-                    clicks.Add(new Point2D(x, y));
-                    var points = clicks.Select(c => new float[] { c.X, c.Y }).ToArray();
-                    var labels = Enumerable.Repeat(1, clicks.Count).ToArray();
+                new Point2D(128, 128), // Center point
+                new Point2D(100, 100), // Top-left area
+                new Point2D(150, 150)  // Bottom-right area
+            };
+            
+            Console.WriteLine($"Using predefined points: {string.Join(", ", clicks.Select(c => $"({c.X}, {c.Y})"))}");
+            
+            // Add points to the first frame
+            var points = clicks.Select(c => new float[] { c.X, c.Y }).ToArray();
+            var labels = Enumerable.Repeat(1, clicks.Count).ToArray();
+            
+            var result = predictor.AddPointsToFrame(0, 1, points, labels);
+            Console.WriteLine($"Added {clicks.Count} points to frame 0");
 
-                    // Add points to the first frame
-                    var result = predictor.AddPointsToFrame(0, 1, points, labels);
-
-                    // Show mask result
-                    var mask = new Mat();
-                    Cv2.Compare(result.MaskLogits[0], Scalar.All(0), mask, 0); // CMP_GT = 0
-                    var maskColor = new Mat(imgDisplayRgb.Size(), MatType.CV_8UC3, Scalar.All(0));
-                    maskColor.SetTo(new Scalar(0, 255, 0), mask);
-                    var maskOverlay = new Mat();
-                    Cv2.AddWeighted(imgDisplayRgb, 0.7, maskColor, 0.3, 0, maskOverlay);
-                    Cv2.Circle(maskOverlay, new OpenCvSharp.Point(x, y), 7, Scalar.Green, -1);
-                    maskOverlay.CopyTo(displayImage);
-                    Cv2.ImShow(windowName, displayImage);
-                }
-            });
-
-            Cv2.NamedWindow(windowName);
-            Cv2.ImShow(windowName, displayImage);
-
-            Console.WriteLine("Click on objects to track, then press ESC to start sequential processing.");
-            while (true)
-            {
-                var key = Cv2.WaitKey(1);
-                if (key == 27) // ESC key
-                    break;
-            }
-
-            Cv2.DestroyAllWindows();
-
-            if (clicks.Count == 0)
-            {
-                Console.WriteLine("No points selected. Exiting.");
-                return;
-            }
+            // Save first frame with points
+            SaveFrameWithPoints(firstFramePath, clicks, resultDir, 0);
 
             Console.WriteLine($"Selected {clicks.Count} points. Starting sequential processing...");
             var averageTime = 0.0;
@@ -152,30 +130,128 @@ namespace EdgeTAM.CSharp
                     foreach (var kvp in videoSegments[frameIdx])
                     {
                         var mask = kvp.Value.Clone();
-                        Cv2.BitwiseOr(combinedMask, mask, combinedMask);
+                        
+                        // Convert probability mask to binary mask (threshold at 0.5)
+                        var binaryMask = new Mat();
+                        
+                        // Debug: Check mask values before thresholding
+                        Console.WriteLine($"DEBUG: Mask type: {mask.Type()}, size: {mask.Width}x{mask.Height}");
+                        if (mask.Type() == MatType.CV_32F)
+                        {
+                            var maskData = new float[mask.Width * mask.Height];
+                            mask.GetArray(out maskData);
+                            Console.WriteLine($"DEBUG: Before thresholding (float) - min={maskData.Min()}, max={maskData.Max()}, >0.5 count={maskData.Count(x => x > 0.5f)}");
+                        }
+                        else if (mask.Type() == MatType.CV_8UC1)
+                        {
+                            var maskData = new byte[mask.Width * mask.Height];
+                            mask.GetArray(out maskData);
+                            Console.WriteLine($"DEBUG: Before thresholding (byte) - min={maskData.Min()}, max={maskData.Max()}, >127 count={maskData.Count(x => x > 127)}");
+                        }
+                        
+                        // Convert CV_8UC1 back to CV_32F if needed, or use appropriate threshold
+                        if (mask.Type() == MatType.CV_8UC1)
+                        {
+                            // For CV_8UC1, threshold at 127 (middle of 0-255 range)
+                            Cv2.Threshold(mask, binaryMask, 127, 255, ThresholdTypes.Binary);
+                        }
+                        else
+                        {
+                            // For CV_32F, threshold at 0.5
+                            Cv2.Threshold(mask, binaryMask, 0.5, 255, ThresholdTypes.Binary);
+                        }
+                        
+                        // Debug: Check binary mask after thresholding
+                        var binaryData = new byte[binaryMask.Width * binaryMask.Height];
+                        binaryMask.GetArray(out binaryData);
+                        Console.WriteLine($"DEBUG: After thresholding - min={binaryData.Min()}, max={binaryData.Max()}, >0 count={binaryData.Count(x => x > 0)}");
+                        
+                        // Ensure mask is the same size and type as combinedMask
+                        if (binaryMask.Width != combinedMask.Width || binaryMask.Height != combinedMask.Height)
+                        {
+                            Cv2.Resize(binaryMask, binaryMask, new OpenCvSharp.Size(combinedMask.Width, combinedMask.Height));
+                        }
+                        
+                        if (binaryMask.Type() != combinedMask.Type())
+                        {
+                            binaryMask.ConvertTo(binaryMask, combinedMask.Type());
+                        }
+                        
+                        Cv2.BitwiseOr(combinedMask, binaryMask, combinedMask);
                     }
 
                     var usedTime = (DateTime.Now - startTime).TotalSeconds;
                     averageTime += usedTime;
                     Console.WriteLine($"Frame {i} processed in {usedTime:F6}s, average time: {averageTime / frames:F6}s");
 
+                    // Process mask (dilation for better visualization)
                     var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new OpenCvSharp.Size(5, 5));
                     var maskDilated = new Mat();
                     Cv2.Dilate(combinedMask, maskDilated, kernel, iterations: 1);
-
-                    var frameImg = Cv2.ImRead(framePath);
-                    var frameImgRgb = frameImg.CvtColor(ColorConversionCodes.BGR2RGB);
-                    var maskColor = new Mat(frameImgRgb.Size(), MatType.CV_8UC3, Scalar.All(0));
-                    maskColor.SetTo(new Scalar(0, 255, 0), maskDilated);
-                    var maskOverlay = new Mat();
-                    Cv2.AddWeighted(frameImgRgb, 0.7, maskColor, 0.3, 0, maskOverlay);
-                    Cv2.ImShow("Sequential Frame", maskOverlay);
-                    Cv2.WaitKey(500); // Display each frame for 500ms
+                    
+                    // Log mask statistics
+                    var maskPixels = Cv2.CountNonZero(maskDilated);
+                    Console.WriteLine($"  Mask pixels: {maskPixels}, Frame size: {predictor.VideoWidth}x{predictor.VideoHeight}");
+                    
+                    // Save frame with mask overlay
+                    SaveFrameWithMask(framePath, maskDilated, resultDir, i);
                 }
             }
 
-            Cv2.DestroyAllWindows();
-            Console.WriteLine("Sequential processing complete!");
+            Console.WriteLine($"Sequential processing complete! Results saved to: {resultDir}");
+        }
+
+        private static void SaveFrameWithPoints(string framePath, List<Point2D> points, string resultDir, int frameIndex)
+        {
+            // Load original image
+            var originalImage = Cv2.ImRead(framePath);
+            var imageWithPoints = originalImage.Clone();
+            
+            // Draw points on the image
+            foreach (var point in points)
+            {
+                Cv2.Circle(imageWithPoints, new OpenCvSharp.Point(point.X, point.Y), 5, Scalar.Green, -1);
+                Cv2.Circle(imageWithPoints, new OpenCvSharp.Point(point.X, point.Y), 7, Scalar.White, 2);
+            }
+            
+            // Save image with points
+            var outputPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_with_points.jpg");
+            Cv2.ImWrite(outputPath, imageWithPoints);
+            Console.WriteLine($"  Saved: {outputPath}");
+        }
+
+        private static void SaveFrameWithMask(string framePath, Mat mask, string resultDir, int frameIndex)
+        {
+            // Load original image
+            var originalImage = Cv2.ImRead(framePath);
+            
+            // Resize mask to match original image if needed
+            if (mask.Width != originalImage.Width || mask.Height != originalImage.Height)
+            {
+                Cv2.Resize(mask, mask, new OpenCvSharp.Size(originalImage.Width, originalImage.Height));
+            }
+            
+            // Create colored mask overlay
+            var coloredMask = new Mat(originalImage.Size(), MatType.CV_8UC3, Scalar.All(0));
+            coloredMask.SetTo(new Scalar(0, 255, 0), mask); // Green mask
+            
+            // Blend original image with mask
+            var maskOverlay = new Mat();
+            Cv2.AddWeighted(originalImage, 0.7, coloredMask, 0.3, 0, maskOverlay);
+            
+            // Save original image
+            var originalPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_original.jpg");
+            Cv2.ImWrite(originalPath, originalImage);
+            
+            // Save mask only
+            var maskPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_mask.jpg");
+            Cv2.ImWrite(maskPath, mask);
+            
+            // Save mask overlay
+            var overlayPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_overlay.jpg");
+            Cv2.ImWrite(overlayPath, maskOverlay);
+            
+            Console.WriteLine($"  Saved: {originalPath}, {maskPath}, {overlayPath}");
         }
     }
 
