@@ -23,12 +23,12 @@ namespace EdgeTAM.CSharp
         public int VideoHeight => _videoHeight;
         public int VideoWidth => _videoWidth;
 
-        public SequentialPredictor(string modelCfg, string checkpointPath, string device)
+        public SequentialPredictor(string device)
         {
             _device = device;
             _predictor = new SAM2TopLayerPredictor(
-                onnxModelPath: "../onnx_models/add_points_onnx.onnx",
-                onnxPropagateModelPath: "../onnx_models/propagate_onnx.onnx"
+                onnxModelPath: "onnx_models/add_points_onnx.onnx",
+                onnxPropagateModelPath: "onnx_models/propagate_onnx.onnx"
             );
             
             _imageSize = _predictor.ImageSize;

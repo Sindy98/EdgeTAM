@@ -45,7 +45,7 @@ namespace EdgeTAM.CSharp
             Console.WriteLine($"Using device: {device}");
 
             // Initialize sequential predictor
-            var predictor = new SequentialPredictor(options.Config, options.Checkpoint, device);
+            var predictor = new SequentialPredictor(device);
 
             // Check if video directory exists
             if (!Directory.Exists(options.VideoDir))
@@ -89,8 +89,6 @@ namespace EdgeTAM.CSharp
             var clicks = new List<Point2D>
             {
                 new Point2D(128, 128), // Center point
-                new Point2D(100, 100), // Top-left area
-                new Point2D(150, 150)  // Bottom-right area
             };
             
             Console.WriteLine($"Using predefined points: {string.Join(", ", clicks.Select(c => $"({c.X}, {c.Y})"))}");
