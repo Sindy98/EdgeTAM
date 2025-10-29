@@ -18,12 +18,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Reference Include="OpenCvSharp4.runtime.ubuntu.20.04-x64">
-      <HintPath>/home/xinyu.sun/X/third_party/OpenCvSharp4.runtime.ubuntu.20.04-x64/bin/Debug/net8.0/OpenCvSharp4.runtime.ubuntu.20.04-x64.dll</HintPath>
-    </Reference>
-  </ItemGroup>
-
-  <ItemGroup>
     <None Include="/home/xinyu.sun/X/third_party/OpenCvSharp4.runtime.ubuntu.20.04-x64/bin/Debug/net8.0/runtimes/linux-x64/native/libOpenCvSharpExtern.so">
       <Link>runtimes/linux-x64/native/libOpenCvSharpExtern.so</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

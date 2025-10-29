@@ -27,8 +27,8 @@ namespace EdgeTAM.CSharp
         {
             _device = device;
             _predictor = new SAM2TopLayerPredictor(
-                onnxModelPath: "onnx_models/add_points_onnx.onnx",
-                onnxPropagateModelPath: "onnx_models/propagate_onnx.onnx"
+                onnxModelPath: "/home/xinyu.sun/Documents/EdgeTAM/onnx_models/add_points_onnx.onnx",
+                onnxPropagateModelPath: "/home/xinyu.sun/Documents/EdgeTAM/onnx_models/propagate_onnx.onnx"
             );
             
             _imageSize = _predictor.ImageSize;
