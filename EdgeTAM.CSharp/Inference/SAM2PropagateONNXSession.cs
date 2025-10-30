@@ -42,20 +42,17 @@ namespace EdgeTAM.CSharp.Inference
             Console.WriteLine($"Output names: {string.Join(", ", _outputNames)}");
         }
 
-        public (float videoHeight, float videoWidth, Mat videoResMasks) RunInference(
+        public (float videoHeight, float videoWidth, Tensor<float> videoResMasks) RunInference(
             Mat currentImage,
-            Mat prevMaskmemFeatures,
-            Mat prevMaskmemPosEnc,
-            Mat prevObjPtr,
-            Mat prevObjectScoreLogits,
+            Tensor<float> prevMaskmemFeatures,
+            Tensor<float> prevMaskmemPosEnc,
+            Tensor<float> prevObjPtr,
+            Tensor<float> prevObjectScoreLogits,
             float videoHeight,
             float videoWidth)
         {
             // Convert Mats to tensor format
             var imageTensor = ConvertMatToDoubleTensor(currentImage); // current_image needs double
-            var maskmemFeaturesTensor = ConvertMatToTensor(prevMaskmemFeatures); // others need float
-            var maskmemPosEncTensor = ConvertMatToTensor(prevMaskmemPosEnc);
-            var objPtrTensor = ConvertMatTo2DTensor(prevObjPtr);
             var videoHeightTensor = new DenseTensor<float>(new[] { videoHeight }, new[] { 1 });
             var videoWidthTensor = new DenseTensor<float>(new[] { videoWidth }, new[] { 1 });
 
@@ -63,9 +60,9 @@ namespace EdgeTAM.CSharp.Inference
             var inputs = new List<NamedOnnxValue>
             {
                 NamedOnnxValue.CreateFromTensor("current_image", imageTensor),
-                NamedOnnxValue.CreateFromTensor("prev_maskmem_features", maskmemFeaturesTensor),
-                NamedOnnxValue.CreateFromTensor("prev_maskmem_pos_enc", maskmemPosEncTensor),
-                NamedOnnxValue.CreateFromTensor("prev_obj_ptr", objPtrTensor),
+                NamedOnnxValue.CreateFromTensor("prev_maskmem_features", prevMaskmemFeatures),
+                NamedOnnxValue.CreateFromTensor("prev_maskmem_pos_enc", prevMaskmemPosEnc),
+                NamedOnnxValue.CreateFromTensor("prev_obj_ptr", prevObjPtr),
                 NamedOnnxValue.CreateFromTensor("video_height", videoHeightTensor),
                 NamedOnnxValue.CreateFromTensor("video_width", videoWidthTensor)
             };
@@ -76,7 +73,44 @@ namespace EdgeTAM.CSharp.Inference
             
             var videoHeightOut = results.First(r => r.Name == "video_height_ori").AsTensor<float>().ToArray()[0];
             var videoWidthOut = results.First(r => r.Name == "video_width_ori").AsTensor<float>().ToArray()[0];
-            var videoResMasks = ConvertTensorToMat(results.First(r => r.Name == "video_res_masks").AsTensor<float>());
+            var videoResMasks = results.First(r => r.Name == "video_res_masks").AsTensor<float>();
+
+            return (videoHeightOut, videoWidthOut, videoResMasks);
+        }
+
+        /// <summary>
+        /// Run inference with a pre-normalized image tensor.
+        /// This method accepts a tensor that has already been normalized with ImageNet normalization.
+        /// </summary>
+        public (float videoHeight, float videoWidth, Tensor<float> videoResMasks) RunInferenceWithTensor(
+            DenseTensor<double> imageTensor,
+            Tensor<float> prevMaskmemFeatures,
+            Tensor<float> prevMaskmemPosEnc,
+            Tensor<float> prevObjPtr,
+            Tensor<float> prevObjectScoreLogits,
+            float videoHeight,
+            float videoWidth)
+        {
+            var videoHeightTensor = new DenseTensor<float>(new[] { videoHeight }, new[] { 1 });
+            var videoWidthTensor = new DenseTensor<float>(new[] { videoWidth }, new[] { 1 });
+
+            // Prepare inputs
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("current_image", imageTensor),
+                NamedOnnxValue.CreateFromTensor("prev_maskmem_features", prevMaskmemFeatures),
+                NamedOnnxValue.CreateFromTensor("prev_maskmem_pos_enc", prevMaskmemPosEnc),
+                NamedOnnxValue.CreateFromTensor("prev_obj_ptr", prevObjPtr),
+                NamedOnnxValue.CreateFromTensor("video_height", videoHeightTensor),
+                NamedOnnxValue.CreateFromTensor("video_width", videoWidthTensor)
+            };
+
+            // Run inference
+            using var results = _session.Run(inputs);
+            
+            var videoHeightOut = results.First(r => r.Name == "video_height_ori").AsTensor<float>().ToArray()[0];
+            var videoWidthOut = results.First(r => r.Name == "video_width_ori").AsTensor<float>().ToArray()[0];
+            var videoResMasks = results.First(r => r.Name == "video_res_masks").AsTensor<float>();
 
             return (videoHeightOut, videoWidthOut, videoResMasks);
         }

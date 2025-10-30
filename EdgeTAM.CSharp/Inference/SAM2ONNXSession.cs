@@ -42,7 +42,7 @@ namespace EdgeTAM.CSharp.Inference
             Console.WriteLine($"Output names: {string.Join(", ", _outputNames)}");
         }
 
-        public (float videoHeight, float videoWidth, Mat videoResMasks, Mat predMasks, Mat maskmemFeatures, Mat maskmemPosEnc, Mat objPtr, Mat objectScoreLogits) RunInference(
+        public (float videoHeight, float videoWidth, Tensor<float> videoResMasks, Tensor<float> predMasks, Tensor<float> maskmemFeatures, Tensor<float> maskmemPosEnc, Tensor<float> objPtr, Tensor<float> objectScoreLogits) RunInference(
             Mat currentImage,
             float[][] points,
             int[] labels,
@@ -72,12 +72,12 @@ namespace EdgeTAM.CSharp.Inference
             
             var videoHeightOut = results.First(r => r.Name == "video_height_ori").AsTensor<float>().ToArray()[0];
             var videoWidthOut = results.First(r => r.Name == "video_width_ori").AsTensor<float>().ToArray()[0];
-            var videoResMasks = ConvertTensorToMat(results.First(r => r.Name == "video_res_masks").AsTensor<float>());
-            var predMasks = ConvertTensorToMat(results.First(r => r.Name == "pred_masks").AsTensor<float>());
-            var maskmemFeatures = ConvertTensorToMat(results.First(r => r.Name == "maskmem_features").AsTensor<float>());
-            var maskmemPosEnc = ConvertTensorToMat(results.First(r => r.Name == "maskmem_pos_enc").AsTensor<float>());
-            var objPtr = ConvertTensorToMat(results.First(r => r.Name == "obj_ptr").AsTensor<float>());
-            var objectScoreLogits = ConvertTensorToMat(results.First(r => r.Name == "object_score_logits").AsTensor<float>());
+            var videoResMasks = results.First(r => r.Name == "video_res_masks").AsTensor<float>();
+            var predMasks = results.First(r => r.Name == "pred_masks").AsTensor<float>();
+            var maskmemFeatures = results.First(r => r.Name == "maskmem_features").AsTensor<float>();
+            var maskmemPosEnc = results.First(r => r.Name == "maskmem_pos_enc").AsTensor<float>();
+            var objPtr = results.First(r => r.Name == "obj_ptr").AsTensor<float>();
+            var objectScoreLogits = results.First(r => r.Name == "object_score_logits").AsTensor<float>();
 
             return (videoHeightOut, videoWidthOut, videoResMasks, predMasks, maskmemFeatures, maskmemPosEnc, objPtr, objectScoreLogits);
         }
@@ -86,7 +86,7 @@ namespace EdgeTAM.CSharp.Inference
         /// Run inference with a pre-normalized image tensor.
         /// This method accepts a tensor that has already been normalized with ImageNet normalization.
         /// </summary>
-        public (float videoHeight, float videoWidth, Mat videoResMasks, Mat predMasks, Mat maskmemFeatures, Mat maskmemPosEnc, Mat objPtr, Mat objectScoreLogits) RunInferenceWithTensor(
+        public (float videoHeight, float videoWidth, Tensor<float> videoResMasks, Tensor<float> predMasks, Tensor<float> maskmemFeatures, Tensor<float> maskmemPosEnc, Tensor<float> objPtr, Tensor<float> objectScoreLogits) RunInferenceWithTensor(
             DenseTensor<double> imageTensor,
             float[][] points,
             int[] labels,
@@ -113,12 +113,12 @@ namespace EdgeTAM.CSharp.Inference
             
             var videoHeightOut = results.First(r => r.Name == "video_height_ori").AsTensor<float>().ToArray()[0];
             var videoWidthOut = results.First(r => r.Name == "video_width_ori").AsTensor<float>().ToArray()[0];
-            var videoResMasks = ConvertTensorToMat(results.First(r => r.Name == "video_res_masks").AsTensor<float>());
-            var predMasks = ConvertTensorToMat(results.First(r => r.Name == "pred_masks").AsTensor<float>());
-            var maskmemFeatures = ConvertTensorToMat(results.First(r => r.Name == "maskmem_features").AsTensor<float>());
-            var maskmemPosEnc = ConvertTensorToMat(results.First(r => r.Name == "maskmem_pos_enc").AsTensor<float>());
-            var objPtr = ConvertTensorToMat(results.First(r => r.Name == "obj_ptr").AsTensor<float>());
-            var objectScoreLogits = ConvertTensorToMat(results.First(r => r.Name == "object_score_logits").AsTensor<float>());
+            var videoResMasks = results.First(r => r.Name == "video_res_masks").AsTensor<float>();
+            var predMasks = results.First(r => r.Name == "pred_masks").AsTensor<float>();
+            var maskmemFeatures = results.First(r => r.Name == "maskmem_features").AsTensor<float>();
+            var maskmemPosEnc = results.First(r => r.Name == "maskmem_pos_enc").AsTensor<float>();
+            var objPtr = results.First(r => r.Name == "obj_ptr").AsTensor<float>();
+            var objectScoreLogits = results.First(r => r.Name == "object_score_logits").AsTensor<float>();
 
             return (videoHeightOut, videoWidthOut, videoResMasks, predMasks, maskmemFeatures, maskmemPosEnc, objPtr, objectScoreLogits);
         }
@@ -222,6 +222,80 @@ namespace EdgeTAM.CSharp.Inference
             }
             
             throw new NotSupportedException($"Unsupported tensor dimensions: {string.Join(", ", dimensions)}");
+        }
+
+        /// <summary>
+        /// Converts videoResMasks tensor to Mat by finding values > 0.
+        /// This creates a binary mask where values > 0 become 255 (white) and others become 0 (black).
+        /// </summary>
+        /// <param name="videoResMasks">The videoResMasks tensor</param>
+        /// <returns>Mat with binary mask</returns>
+        public static Mat ConvertVideoResMasksToMat(Tensor<float> videoResMasks)
+        {
+            var dimensions = videoResMasks.Dimensions.ToArray();
+            var data = videoResMasks.ToArray();
+            
+            Console.WriteLine($"DEBUG: Converting videoResMasks tensor with dimensions: [{string.Join(", ", dimensions)}]");
+            
+            if (dimensions.Length == 4)
+            {
+                // For 4D tensors, assume (batch, channels, height, width) and take first batch, first channel
+                var channels = dimensions[1];
+                var height = dimensions[2];
+                var width = dimensions[3];
+                var batchChannelData = new float[height * width];
+                Array.Copy(data, 0, batchChannelData, 0, height * width);
+                
+                // Convert to binary mask: values <= 0 become 255 (object), others become 0 (background)
+                // This handles cases where the model outputs negative values for the object
+                var maskData = new byte[height * width];
+                for (int i = 0; i < batchChannelData.Length; i++)
+                {
+                    maskData[i] = batchChannelData[i] <= 0 ? (byte)255 : (byte)0;
+                }
+                
+                Console.WriteLine($"DEBUG: Binary mask - object pixels (255) count={maskData.Count(x => x > 0)}");
+                
+                return new Mat(height, width, MatType.CV_8U, maskData);
+            }
+            else if (dimensions.Length == 3)
+            {
+                // For 3D tensors, assume (batch, height, width) and take first batch
+                var height = dimensions[1];
+                var width = dimensions[2];
+                var batchData = new float[height * width];
+                Array.Copy(data, 0, batchData, 0, height * width);
+                
+                // Convert to binary mask: values <= 0 become 255 (object), others become 0 (background)
+                var maskData = new byte[height * width];
+                for (int i = 0; i < batchData.Length; i++)
+                {
+                    maskData[i] = batchData[i] <= 0 ? (byte)255 : (byte)0;
+                }
+                
+                Console.WriteLine($"DEBUG: Binary mask - object pixels (255) count={maskData.Count(x => x > 0)}");
+                
+                return new Mat(height, width, MatType.CV_8U, maskData);
+            }
+            else if (dimensions.Length == 2)
+            {
+                // For 2D tensors, assume (height, width)
+                var height = dimensions[0];
+                var width = dimensions[1];
+                
+                // Convert to binary mask: values <= 0 become 255 (object), others become 0 (background)
+                var maskData = new byte[height * width];
+                for (int i = 0; i < data.Length; i++)
+                {
+                    maskData[i] = data[i] <= 0 ? (byte)255 : (byte)0;
+                }
+                
+                Console.WriteLine($"DEBUG: Binary mask - object pixels (255) count={maskData.Count(x => x > 0)}");
+                
+                return new Mat(height, width, MatType.CV_8U, maskData);
+            }
+            
+            throw new NotSupportedException($"Unsupported tensor dimensions for videoResMasks: {string.Join(", ", dimensions)}");
         }
 
         public void Dispose()

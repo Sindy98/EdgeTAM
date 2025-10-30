@@ -78,7 +78,10 @@ namespace EdgeTAM.CSharp.Inference
             // Store results in inference state
             StoreAddPointsResults(inferenceState, frameIdx, objId, videoResMasks, predMasks, maskmemFeatures, maskmemPosEnc, objPtr, objectScoreLogits);
 
-            return new AddPointsResult(frameIdx, new[] { objId }, new[] { videoResMasks });
+            // Convert videoResMasks tensor to Mat for the result
+            var videoResMasksMat = SAM2ONNXSession.ConvertVideoResMasksToMat(videoResMasks);
+
+            return new AddPointsResult(frameIdx, new[] { objId }, new[] { videoResMasksMat });
         }
 
         public IEnumerable<(int frameIdx, int[] objIds, Mat videoResMasks)> PropagateInVideo(
@@ -112,22 +115,22 @@ namespace EdgeTAM.CSharp.Inference
                 var prevFrameIdx = frameIdx - 1;
                 var prevOut = GetPreviousFrameOutput(inferenceState, prevFrameIdx);
                 
-                Mat prevMaskmemFeatures, prevMaskmemPosEnc, prevObjPtr, prevObjectScoreLogits;
+                Tensor<float> prevMaskmemFeatures, prevMaskmemPosEnc, prevObjPtr, prevObjectScoreLogits;
                 
                 if (prevOut == null)
                 {
-                // No previous frame data, use zeros
-                prevMaskmemFeatures = new Mat(1, 512, MatType.CV_32F, Scalar.All(0));
-                prevMaskmemPosEnc = new Mat(1, 512, MatType.CV_32F, Scalar.All(0));
-                prevObjPtr = new Mat(1, 256, MatType.CV_32F, Scalar.All(0));
-                prevObjectScoreLogits = new Mat(1, 1, MatType.CV_32F, Scalar.All(0));
+                    // No previous frame data, use zero tensors
+                    prevMaskmemFeatures = new DenseTensor<float>(new float[512], new[] { 1, 512 });
+                    prevMaskmemPosEnc = new DenseTensor<float>(new float[512], new[] { 1, 512 });
+                    prevObjPtr = new DenseTensor<float>(new float[256], new[] { 1, 256 });
+                    prevObjectScoreLogits = new DenseTensor<float>(new float[1], new[] { 1, 1 });
                 }
                 else
                 {
-                    prevMaskmemFeatures = prevOut["maskmem_features"] as Mat;
-                    prevMaskmemPosEnc = prevOut["maskmem_pos_enc"] as Mat;
-                    prevObjPtr = prevOut["obj_ptr"] as Mat;
-                    prevObjectScoreLogits = prevOut["object_score_logits"] as Mat;
+                    prevMaskmemFeatures = prevOut["maskmem_features"] as Tensor<float>;
+                    prevMaskmemPosEnc = prevOut["maskmem_pos_enc"] as Tensor<float>;
+                    prevObjPtr = prevOut["obj_ptr"] as Tensor<float>;
+                    prevObjectScoreLogits = prevOut["object_score_logits"] as Tensor<float>;
                 }
 
                 // Run ONNX inference
@@ -140,7 +143,14 @@ namespace EdgeTAM.CSharp.Inference
                     inferenceState.VideoHeight,
                     inferenceState.VideoWidth);
 
-                yield return (frameIdx, objIds, videoResMasks);
+                // Convert videoResMasks to Mat for the result
+                var videoResMasksMat = SAM2ONNXSession.ConvertVideoResMasksToMat(videoResMasks);
+                
+                // Apply 3x3 dilation to the mask
+                var kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3));
+                Cv2.Dilate(videoResMasksMat, videoResMasksMat, kernel);
+
+                yield return (frameIdx, objIds, videoResMasksMat);
             }
         }
 
@@ -213,7 +223,7 @@ namespace EdgeTAM.CSharp.Inference
                     for (int x = 0; x < width; x++)
                     {
                         var pixel = pixelData[y * width + x];
-                        var normalizedValue = (pixel[c] / 255.0 - imageMean[c]) / imageStd[c];
+                        var normalizedValue = (pixel[c] / 255.0);
                         tensor[c, y, x] = normalizedValue;
                     }
                 }
@@ -250,7 +260,7 @@ namespace EdgeTAM.CSharp.Inference
         }
 
         private void StoreAddPointsResults(InferenceState inferenceState, int frameIdx, int objId, 
-            Mat videoResMasks, Mat predMasks, Mat maskmemFeatures, Mat maskmemPosEnc, Mat objPtr, Mat objectScoreLogits)
+            Tensor<float> videoResMasks, Tensor<float> predMasks, Tensor<float> maskmemFeatures, Tensor<float> maskmemPosEnc, Tensor<float> objPtr, Tensor<float> objectScoreLogits)
         {
             // Store results in the appropriate output dictionary
             var output = new Dictionary<string, object>
