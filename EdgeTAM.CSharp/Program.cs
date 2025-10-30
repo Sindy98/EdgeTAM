@@ -33,12 +33,9 @@ namespace EdgeTAM.CSharp
 
         static async Task RunSequentialPrediction(CommandLineOptions options)
         {
-            // Set up OpenCV library path
-            var opencvPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "runtimes", "linux-x64", "native");
-            var currentLdPath = Environment.GetEnvironmentVariable("LD_LIBRARY_PATH") ?? "";
-            var newLdPath = opencvPath + ":" + currentLdPath;
-            Environment.SetEnvironmentVariable("LD_LIBRARY_PATH", newLdPath);
-            Console.WriteLine($"Set LD_LIBRARY_PATH to: {opencvPath}");
+           
+
+          
             
             // Set up device
             var device = DeviceHelper.SetupDevice();
