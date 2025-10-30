@@ -306,19 +306,19 @@ namespace EdgeTAM.CSharp
             var maskOverlay = new Mat();
             Cv2.AddWeighted(originalImage, 0.7, coloredMask, 0.3, 0, maskOverlay);
             
-            // Save original image
-            var originalPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_original.jpg");
-            Cv2.ImWrite(originalPath, originalImage);
+            // // Save original image
+            // var originalPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_original.jpg");
+            // Cv2.ImWrite(originalPath, originalImage);
             
-            // Save mask only
-            var maskPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_mask.jpg");
-            Cv2.ImWrite(maskPath, mask);
+            // // Save mask only
+            // var maskPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_mask.jpg");
+            // Cv2.ImWrite(maskPath, mask);
             
             // Save mask overlay
             var overlayPath = Path.Combine(resultDir, $"frame_{frameIndex:D3}_overlay.jpg");
             Cv2.ImWrite(overlayPath, maskOverlay);
             
-            Console.WriteLine($"  Saved: {originalPath}, {maskPath}, {overlayPath}");
+            // Console.WriteLine($"  Saved: {originalPath}, {maskPath}, {overlayPath}");
         }
     }
 
