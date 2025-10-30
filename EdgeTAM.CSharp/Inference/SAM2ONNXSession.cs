@@ -5,6 +5,7 @@ using System.Linq;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using OpenCvSharp;
+using EdgeTAM.CSharp.Utils;
 
 namespace EdgeTAM.CSharp.Inference
 {
@@ -25,10 +26,8 @@ namespace EdgeTAM.CSharp.Inference
                 throw new FileNotFoundException($"ONNX model file not found: {onnxModelPath}");
             }
             
-            // Set up ONNX Runtime providers
-            var sessionOptions = new SessionOptions();
-            
-            // Let ONNX Runtime use default providers to avoid execution provider issues
+            // Set up ONNX Runtime providers using DeviceHelper
+            var sessionOptions = DeviceHelper.CreateSessionOptions(device);
 
             // Create ONNX Runtime session
             _session = new InferenceSession(onnxModelPath, sessionOptions);
@@ -37,7 +36,7 @@ namespace EdgeTAM.CSharp.Inference
             _inputNames = _session.InputMetadata.Keys.ToArray();
             _outputNames = _session.OutputMetadata.Keys.ToArray();
             
-            Console.WriteLine($"ONNX session loaded with default providers");
+            Console.WriteLine($"ONNX session loaded for device: {device}");
             Console.WriteLine($"Input names: {string.Join(", ", _inputNames)}");
             Console.WriteLine($"Output names: {string.Join(", ", _outputNames)}");
         }
