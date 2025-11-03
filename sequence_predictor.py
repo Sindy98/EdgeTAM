@@ -66,7 +66,6 @@ class SequentialPredictor:
             clear_non_cond_mem_around_input=model_predictor.clear_non_cond_mem_around_input,
         )
 
-        self.inference_state = None
         self.current_frame_idx = 0
         self.video_height = None
         self.video_width = None
@@ -87,43 +86,15 @@ class SequentialPredictor:
         self.video_height = height
         self.video_width = width
         
-        # Initialize inference state with just the first frame
-        self.inference_state = {}
-        self.inference_state["images"] = img.unsqueeze(0).to(self.device)  # (1, 3, H, W)
-        self.inference_state["num_frames"] = 1  # Start with just one frame
-        self.inference_state["offload_video_to_cpu"] = False
-        self.inference_state["offload_state_to_cpu"] = False
-        self.inference_state["video_height"] = height
-        self.inference_state["video_width"] = width
-        self.inference_state["device"] = self.device
-        self.inference_state["storage_device"] = self.device
-        
-        # Initialize tracking state
-        self.inference_state["point_inputs_per_obj"] = {}
-        self.inference_state["mask_inputs_per_obj"] = {}
-        self.inference_state["cached_features"] = {}
-        self.inference_state["constants"] = {}
-        self.inference_state["obj_id_to_idx"] = OrderedDict()
-        self.inference_state["obj_idx_to_id"] = OrderedDict()
-        self.inference_state["obj_ids"] = []
-        
-        # Initialize output dictionaries
-        self.inference_state["output_dict"] = {
-            "cond_frame_outputs": {},
-            "non_cond_frame_outputs": {},
-        }
-        self.inference_state["output_dict_per_obj"] = {}
-        self.inference_state["temp_output_dict_per_obj"] = {}
-        
-        # Initialize consolidated frame tracking
-        self.inference_state["consolidated_frame_inds"] = {
-            "cond_frame_outputs": set(),
-            "non_cond_frame_outputs": set(),
-        }
-        
-        # Initialize tracking metadata
-        self.inference_state["tracking_has_started"] = False
-        self.inference_state["frames_already_tracked"] = {}
+        # Initialize predictor state with just the first frame
+        images = img.unsqueeze(0).to(self.device)  # (1, 3, H, W)
+        self.predictor.initialize_state(
+            images=images,
+            video_height=height,
+            video_width=width,
+            offload_video_to_cpu=False,
+            offload_state_to_cpu=False
+        )
         
         self.current_frame_idx = 0
         
@@ -144,7 +115,7 @@ class SequentialPredictor:
         Returns:
             Frame index of the added frame
         """
-        if self.inference_state is None:
+        if self.predictor.images is None:
             raise RuntimeError("Must initialize with first frame before adding more frames")
             
         if not os.path.exists(frame_path):
@@ -153,14 +124,14 @@ class SequentialPredictor:
         img, height, width = get_image(frame_path, self.image_size)
         
         # Add the new frame to the images tensor
-        self.inference_state["images"] = torch.cat([
-            self.inference_state["images"][:1], 
+        self.predictor.images = torch.cat([
+            self.predictor.images[:1], 
             img.unsqueeze(0).to(self.device)
         ], dim=0)
         
         # Update frame count
-        self.inference_state["num_frames"] = 2
-        self.current_frame_idx = self.inference_state["num_frames"] - 1
+        self.predictor.num_frames = 2
+        self.current_frame_idx = self.predictor.num_frames - 1
         
         return self.current_frame_idx
     
@@ -178,17 +149,14 @@ class SequentialPredictor:
         Returns:
             Tuple of (frame_idx, obj_ids, mask_logits)
         """
-        if self.inference_state is None:
+        if self.predictor.images is None:
             raise RuntimeError("Must initialize with first frame before adding points")
             
-        if frame_idx >= self.inference_state["num_frames"]:
+        if frame_idx >= self.predictor.num_frames:
             raise ValueError(f"Frame index {frame_idx} exceeds available frames")
-
-
         
         # Use the predictor's add_new_points_or_box method
         return self.predictor.add_new_points_or_box(
-            inference_state=self.inference_state,
             frame_idx=frame_idx,
             obj_id=obj_id,
             points=points,
@@ -207,7 +175,7 @@ class SequentialPredictor:
         Returns:
             Dictionary containing segmentation results for each frame
         """
-        if self.inference_state is None:
+        if self.predictor.images is None:
             raise RuntimeError("Must initialize with first frame before propagation")
             
         if start_frame_idx is None:
@@ -217,14 +185,24 @@ class SequentialPredictor:
         video_segments = {}
         
         for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
-            self.inference_state,
             start_frame_idx=start_frame_idx,
             max_frame_num_to_track=1  # Only process one frame at a time
         ):
-            video_segments[out_frame_idx] = {
-            out_obj_id: (out_mask_logits[i] > 0.0).cpu().numpy()
-            for i, out_obj_id in enumerate(out_obj_ids)
-            }
+            # out_mask_logits shape is (batch, num_objects, H, W), typically (1, num_objects, H, W)
+            # We need to index into the batch dimension first, then the object dimension
+            if out_mask_logits.dim() == 4:
+                # Shape is (batch, num_objects, H, W)
+                batch_idx = 0
+                video_segments[out_frame_idx] = {
+                    out_obj_id: (out_mask_logits[batch_idx, i] > 0.0).cpu().numpy()
+                    for i, out_obj_id in enumerate(out_obj_ids)
+                }
+            else:
+                # Fallback for other shapes
+                video_segments[out_frame_idx] = {
+                    out_obj_id: (out_mask_logits[i] > 0.0).cpu().numpy()
+                    for i, out_obj_id in enumerate(out_obj_ids)
+                }
             
         return video_segments
     
@@ -238,15 +216,14 @@ class SequentialPredictor:
         Returns:
             Dictionary mapping object IDs to segmentation masks
         """
-        if self.inference_state is None:
+        if self.predictor.images is None:
             raise RuntimeError("Must initialize with first frame")
             
-        if frame_idx >= self.inference_state["num_frames"]:
+        if frame_idx >= self.predictor.num_frames:
             raise ValueError(f"Frame index {frame_idx} exceeds available frames")
         
         # Check if we have results for this frame
-        output_dict = self.inference_state["output_dict"]
-        consolidated_frame_inds = self.inference_state["consolidated_frame_inds"]
+        output_dict = self.predictor.output_dict
         
         # Look for results in both conditioning and non-conditioning outputs
         frame_results = {}
@@ -255,7 +232,7 @@ class SequentialPredictor:
         if frame_idx in output_dict["cond_frame_outputs"]:
             frame_output = output_dict["cond_frame_outputs"][frame_idx]
             if "pred_masks_video_res" in frame_output:
-                obj_ids = self.inference_state["obj_ids"]
+                obj_ids = self.predictor.obj_ids
                 masks = frame_output["pred_masks_video_res"]
                 for i, obj_id in enumerate(obj_ids):
                     frame_results[obj_id] = (masks[i] > 0.0).cpu().numpy()
@@ -264,7 +241,7 @@ class SequentialPredictor:
         if frame_idx in output_dict["non_cond_frame_outputs"]:
             frame_output = output_dict["non_cond_frame_outputs"][frame_idx]
             if "pred_masks_video_res" in frame_output:
-                obj_ids = self.inference_state["obj_ids"]
+                obj_ids = self.predictor.obj_ids
                 masks = frame_output["pred_masks_video_res"]
                 for i, obj_id in enumerate(obj_ids):
                     frame_results[obj_id] = (masks[i] > 0.0).cpu().numpy()
@@ -281,14 +258,14 @@ class SequentialPredictor:
         Returns:
             Frame image as numpy array
         """
-        if self.inference_state is None:
+        if self.predictor.images is None:
             raise RuntimeError("Must initialize with first frame")
             
-        if frame_idx >= self.inference_state["num_frames"]:
+        if frame_idx >= self.predictor.num_frames:
             raise ValueError(f"Frame index {frame_idx} exceeds available frames")
         
         # Get the frame from the images tensor
-        frame_tensor = self.inference_state["images"][frame_idx]
+        frame_tensor = self.predictor.images[frame_idx]
         
         # Convert from tensor to numpy array and denormalize
         frame_np = frame_tensor.cpu().numpy().transpose(1, 2, 0)
@@ -304,7 +281,7 @@ class SequentialPredictor:
     
     def reset(self):
         """Reset the predictor to initial state."""
-        self.inference_state = None
+        self.predictor.reset_state()
         self.current_frame_idx = 0
         self.video_height = None
         self.video_width = None
@@ -463,9 +440,18 @@ def main():
         if frame_idx in video_segments:
             frames += 1
             combined_mask = np.zeros((predictor.video_height, predictor.video_width), dtype=np.uint8)
+            print(f"  Found {len(video_segments[frame_idx])} objects in video_segments for frame {frame_idx}")
             for obj_id, mask in video_segments[frame_idx].items():
-                mask = mask.astype(np.uint8)[0]
+                # mask is already (H, W) from the indexing fix above
+                if mask.ndim > 2:
+                    # If there's an extra dimension, squeeze it
+                    mask = mask.squeeze()
+                mask = (mask > 0.0).astype(np.uint8)
+                mask_sum = mask.sum()
+                print(f"  Object {obj_id}: mask shape={mask.shape}, non-zero pixels={mask_sum}")
                 combined_mask = np.logical_or(combined_mask, mask).astype(np.uint8)
+            print(f"  Combined mask: non-zero pixels={combined_mask.sum()}")
+            
             used_time = time.time() - start_time
             average_time += used_time
             print(f"Frame {i} processed in {used_time:.6f}s, average time: {average_time/frames:.6f}s")
@@ -478,6 +464,8 @@ def main():
             mask_overlay = cv2.addWeighted(frame_img, 0.7, mask_color * mask_dilated[..., None], 0.3, 0)
             cv2.imshow(f"Sequential Frame", mask_overlay)
             cv2.waitKey(500)  # Display each frame for 500ms
+        else:
+            print(f"  Warning: frame_idx {frame_idx} not found in video_segments. Keys: {list(video_segments.keys())}")
     
     cv2.destroyAllWindows()
     print("Sequential processing complete!")
