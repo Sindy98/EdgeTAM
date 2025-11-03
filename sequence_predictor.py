@@ -15,8 +15,9 @@ def get_image(path, image_size: int):
     if not os.path.exists(path):
         raise FileNotFoundError(f"Image not found: {path}")
 
-    img_pil = Image.open(path)
-    img_np = np.array(img_pil.convert("RGB").resize((image_size, image_size)))
+    img_cv2 = cv2.imread(path)
+    # img_cv2 = cv2.cvtColor(img_cv2, cv2.COLOR_BGR2RGB)
+    img_np = cv2.resize(img_cv2, (image_size, image_size))
     if img_np.dtype == np.uint8:  # np.uint8 is expected for JPEG images
         img_np = img_np / 255.0
     
@@ -30,7 +31,7 @@ def get_image(path, image_size: int):
     
     # Convert to torch tensor for compatibility with existing code
     img = torch.from_numpy(img_np)
-    height, width = img_pil.size[1], img_pil.size[0]
+    height, width = img_cv2.shape[1], img_cv2.shape[0]
     return img, height, width
 
 class SequentialPredictor:
@@ -309,13 +310,13 @@ class SequentialPredictor:
 
 
 def setup_device():
-    """Set up the computation device and configure PyTorch settings."""
+    # """Set up the computation device and configure PyTorch settings."""
     if torch.cuda.is_available():
         device = torch.device("cuda")
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
     else:
-        device = torch.device("cpu")
+        device = torch.device("cuda")
     
     print(f"using device: {device}")
 

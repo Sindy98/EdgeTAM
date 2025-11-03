@@ -27,7 +27,7 @@ class SAM2ONNXSession:
         
         # Set up ONNX Runtime providers
         if device == "cuda" and torch.cuda.is_available():
-            providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            providers = ['CUDAExecutionProvider']
         else:
             providers = ['CPUExecutionProvider']
             
