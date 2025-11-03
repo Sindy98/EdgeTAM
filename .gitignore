@@ -7,5 +7,22 @@ __pycache__/
 build/*
 _C.*
 outputs/*
-*/bin/*
-*/obj/*
+
+# Large model files and checkpoints
+checkpoints/*.pt
+checkpoints/*.pth
+checkpoints/*.ckpt
+onnx_models/*.onnx
+
+# Build artifacts (more comprehensive)
+**/bin/**
+**/obj/**
+*.dll
+*.so
+*.dylib
+*.aar
+*.xcframework
+
+# Examples and test results
+examples/result/
+example/
