@@ -50,17 +50,21 @@ class SequentialPredictor:
             device: Device to run inference on
         """
         self.device = device
-
-        self.predictor = SAM2TopLayerPredictor(
-            onnx_model_path="onnx_models/add_points_onnx.onnx",
-            onnx_propagate_model_path="onnx_models/propagate_onnx.onnx",
+        
+        # Build the SAM2VideoPredictor model
+        model_predictor = build_sam2_video_predictor(
+            model_cfg, 
+            checkpoint_path, 
+            device=device
         )
         
-
-
-        print(f"  - Add Points ONNX model: {self.predictor.onnx_session is not None}")
-
-        print(f"  - Propagate ONNX model: {self.predictor.onnx_propagate_session is not None}")
+        # Create the top layer predictor with the model
+        self.predictor = SAM2TopLayerPredictor(
+            model_predictor,
+            fill_hole_area=model_predictor.fill_hole_area,
+            non_overlap_masks=model_predictor.non_overlap_masks,
+            clear_non_cond_mem_around_input=model_predictor.clear_non_cond_mem_around_input,
+        )
 
         self.inference_state = None
         self.current_frame_idx = 0
@@ -189,6 +193,7 @@ class SequentialPredictor:
             obj_id=obj_id,
             points=points,
             labels=labels,
+            clear_old_points=True,
             normalize_coords=True
         )
     
@@ -207,10 +212,6 @@ class SequentialPredictor:
             
         if start_frame_idx is None:
             start_frame_idx = self.current_frame_idx
-            
-
-        print(f"  Using ONNX propagation for frame {start_frame_idx}")
-
             
         # Run propagation for just the next frame
         video_segments = {}
