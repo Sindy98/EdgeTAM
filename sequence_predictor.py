@@ -4,235 +4,11 @@ import numpy as np
 import torch
 import cv2
 import time
+import pickle
+from collections import OrderedDict
 from typing import Optional, Tuple, Dict, Any
 from sam2.build_sam import build_sam2_video_predictor
 from sam2.sam2_top_layer_predictor import SAM2TopLayerPredictor
-
-
-class SequentialPredictor:
-    """
-    A wrapper around SAM2VideoPredictor that supports sequential frame processing.
-    Instead of loading all frames at once, this class processes frames one by one.
-    """
-    
-    def __init__(self, model_cfg: str, checkpoint_path: str, device: torch.device):
-        """
-        Initialize the sequential predictor.
-        
-        Args:
-            model_cfg: Path to model configuration file
-            checkpoint_path: Path to model checkpoint
-            device: Device to run inference on
-        """
-        self.device = device
-        
-        # Build the SAM2VideoPredictor model
-        model_predictor = build_sam2_video_predictor(
-            model_cfg, 
-            checkpoint_path, 
-            device=device
-        )
-        
-        # Create the top layer predictor with the model
-        self.predictor = SAM2TopLayerPredictor(
-            model_predictor,
-            fill_hole_area=model_predictor.fill_hole_area,
-            non_overlap_masks=model_predictor.non_overlap_masks,
-            clear_non_cond_mem_around_input=model_predictor.clear_non_cond_mem_around_input,
-        )
-
-        self.current_frame_idx = 0
-        self.video_height = None
-        self.video_width = None
-        self.image_size = self.predictor.image_size
-        self.frame_images = {}  # Store frame images for retrieval if needed
-        
-    def init_with_first_frame(self, first_frame_path: str) -> Dict[str, Any]:
-        """
-        Initialize the predictor with just the first frame.
-        Note: This method only loads the image to get dimensions.
-        The actual frame processing happens in add_points_to_frame.
-        
-        Args:
-            first_frame_path: Path to the first frame image
-            
-        Returns:
-            Dictionary containing initialization info
-        """
-        # Load image to get dimensions
-        img_cv2 = cv2.imread(first_frame_path)
-        if img_cv2 is None:
-            raise FileNotFoundError(f"Could not read image: {first_frame_path}")
-        
-        # Store video dimensions (original size, not resized)
-        self.video_height, self.video_width = img_cv2.shape[:2]
-        
-        # Store the first frame image for later use
-        self.frame_images[0] = img_cv2.copy()
-        
-        self.current_frame_idx = 0
-        
-        return {
-            "video_height": self.video_height,
-            "video_width": self.video_width,
-            "num_frames": 1,
-            "current_frame_idx": 0
-        }
-    
-    def load_frame_image(self, frame_path: str) -> np.ndarray:
-        """
-        Load a frame image from path.
-        
-        Args:
-            frame_path: Path to the frame image
-            
-        Returns:
-            cv2 image as numpy array (BGR format, uint8)
-        """
-        if not os.path.exists(frame_path):
-            raise FileNotFoundError(f"Frame not found: {frame_path}")
-        
-        img_cv2 = cv2.imread(frame_path)
-        if img_cv2 is None:
-            raise ValueError(f"Could not read image: {frame_path}")
-        
-        return img_cv2
-    
-    def add_points_to_frame(self, image: np.ndarray, obj_id: int, points: np.ndarray, 
-                           labels: np.ndarray) -> Tuple[int, list, torch.Tensor]:
-        """
-        Add points to a specific frame for object tracking.
-        
-        Args:
-            image: cv2 image as numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
-            obj_id: Object ID for tracking
-            points: Array of point coordinates
-            labels: Array of point labels (1 for positive, 0 for negative)
-            
-        Returns:
-            Tuple of (frame_idx, obj_ids, mask_logits)
-        """
-        # Store video dimensions if not set
-        if self.video_height is None or self.video_width is None:
-            self.video_height, self.video_width = image.shape[:2]
-        
-        # Store the first frame image
-        self.frame_images[0] = image.copy()
-        
-        # Use the predictor's add_new_points_or_box method
-        frame_idx, obj_ids, mask_logits = self.predictor.add_new_points_or_box(
-            image=image,
-            obj_id=obj_id,
-            points=points,
-            labels=labels,
-            clear_old_points=True,
-            normalize_coords=True
-        )
-        
-        return frame_idx, obj_ids, mask_logits
-    
-    def propagate_to_next_frame(self, frame_image: np.ndarray) -> Dict[int, Dict[int, np.ndarray]]:
-        """
-        Propagate tracking to the next frame in the sequence.
-        
-        Args:
-            frame_image: cv2 image as numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
-            
-        Returns:
-            Dictionary containing segmentation results for the frame
-        """
-        # Check that we have points added first
-        if len(self.predictor.output_dict["cond_frame_outputs"]) == 0:
-            raise RuntimeError("Must add points to first frame before propagation")
-        
-        # Use propagate_frame to process the new frame
-        frame_idx, obj_ids, mask_logits = self.predictor.propagate_frame(frame_image)
-        
-        # Store the frame image for later retrieval
-        self.frame_images[frame_idx] = frame_image.copy()
-        self.current_frame_idx = frame_idx
-        
-        # Process mask_logits - shape is (batch, num_objects, H, W) or (num_objects, H, W)
-        video_segments = {}
-
-        # Shape is (batch, num_objects, H, W)
-        batch_idx = 0
-        video_segments[frame_idx] = {
-            obj_id: (mask_logits[batch_idx, i] > 0.0).cpu().numpy()
-            for i, obj_id in enumerate(obj_ids)
-        }
-        
-        return video_segments
-    
-    def get_current_frame_segmentation(self, frame_idx: int) -> Dict[int, np.ndarray]:
-        """
-        Get segmentation results for a specific frame.
-        
-        Args:
-            frame_idx: Index of the frame
-            
-        Returns:
-            Dictionary mapping object IDs to segmentation masks
-        """
-        # Check if we have results for this frame
-        output_dict = self.predictor.output_dict
-        
-        # Look for results in both conditioning and non-conditioning outputs
-        frame_results = {}
-        
-        # Check conditioning frame outputs
-        if frame_idx in output_dict["cond_frame_outputs"]:
-            frame_output = output_dict["cond_frame_outputs"][frame_idx]
-            if "pred_masks_video_res" in frame_output:
-                obj_ids = self.predictor.obj_ids
-                masks = frame_output["pred_masks_video_res"]
-                # Handle different mask shapes
-                if masks.dim() == 4:  # (batch, num_objects, H, W)
-                    masks = masks[0]  # Remove batch dimension
-                for i, obj_id in enumerate(obj_ids):
-                    if masks.dim() == 3:  # (num_objects, H, W)
-                        frame_results[obj_id] = (masks[i] > 0.0).cpu().numpy()
-                    else:
-                        frame_results[obj_id] = (masks > 0.0).cpu().numpy()
-        
-        # Check non-conditioning frame outputs
-        if frame_idx in output_dict["non_cond_frame_outputs"]:
-            frame_output = output_dict["non_cond_frame_outputs"][frame_idx]
-            if "pred_masks_video_res" in frame_output:
-                obj_ids = self.predictor.obj_ids
-                masks = frame_output["pred_masks_video_res"]
-                # Handle different mask shapes
-                if masks.dim() == 4:  # (batch, num_objects, H, W)
-                    masks = masks[0]  # Remove batch dimension
-                for i, obj_id in enumerate(obj_ids):
-                    if masks.dim() == 3:  # (num_objects, H, W)
-                        frame_results[obj_id] = (masks[i] > 0.0).cpu().numpy()
-                    else:
-                        frame_results[obj_id] = (masks > 0.0).cpu().numpy()
-        
-        return frame_results
-    
-    def get_frame_image(self, frame_idx: int) -> np.ndarray:
-        """
-        Get the image data for a specific frame.
-        
-        Args:
-            frame_idx: Index of the frame
-            
-        Returns:
-            Frame image as numpy array (BGR format, uint8)
-        """
-        if frame_idx not in self.frame_images:
-            raise ValueError(f"Frame index {frame_idx} not found in stored frames")
-        
-        return self.frame_images[frame_idx].copy()
-    
-    def reset(self):
-        """Reset the predictor to initial state."""
-        self.predictor.reset_state()
-        self.current_frame_idx = 0
-        self.video_height = None
-        self.video_width = None
 
 
 def setup_device():
@@ -305,62 +81,44 @@ def main():
     # Set up device
     device = setup_device()
     
-    # Initialize sequential predictor
-    predictor = SequentialPredictor(args.config, args.checkpoint, device)
-    
     # Get list of frame files
     frame_names = [
         p for p in os.listdir(args.video_dir)
         if os.path.splitext(p)[-1] in [".jpg", ".jpeg", ".JPG", ".JPEG"]
     ]
     frame_names.sort(key=lambda p: int(os.path.splitext(p)[0]))
-    
+    model_predictor = build_sam2_video_predictor(
+        args.config,
+        args.checkpoint,
+        device=device
+    )
     if not frame_names:
         print(f"No image files found in {args.video_dir}")
         return
     
-    # Initialize with first frame
+    # Load first frame
     first_frame_path = os.path.join(args.video_dir, frame_names[0])
-    print(f"Initializing with first frame: {first_frame_path}")
-    init_info = predictor.init_with_first_frame(first_frame_path)
-    print(f"Initialized: {init_info}")
+    print(f"Loading first frame: {first_frame_path}")
+    first_frame_bgr = cv2.imread(first_frame_path)
+    if first_frame_bgr is None:
+        raise FileNotFoundError(f"Could not read image: {first_frame_path}")
     
     # Interactive point selection on first frame
     clicks = []
     window_name = "Click to add positive points (ESC to continue)"
-    img_display_bgr = cv2.imread(first_frame_path)  # Keep BGR for processing
-    img_display = cv2.cvtColor(img_display_bgr, cv2.COLOR_BGR2RGB)  # RGB for display
+    img_display = cv2.cvtColor(first_frame_bgr, cv2.COLOR_BGR2RGB)  # RGB for display
+    
+    # Temporary predictor for interactive preview (optional - can be removed for faster startup)
+    preview_history = None
     
     def mouse_callback(event, x, y, flags, param):
+        nonlocal preview_history
         if event == cv2.EVENT_LBUTTONDOWN:
             print(f"Mouse clicked at: ({x}, {y})")
             clicks.append((x, y))
-            points = np.array(clicks, dtype=np.float32)
-            labels = np.array([1] * len(clicks), dtype=np.int32)
-            
-            # Add points to the first frame (use BGR format)
-            frame_idx, obj_ids, mask_logits = predictor.add_points_to_frame(
-                img_display_bgr, obj_id=1, points=points, labels=labels
-            )
-            
-            # Show mask result
-            # mask_logits is video_res_masks with shape (batch, num_objects, H, W) or (num_objects, H, W)
-            if mask_logits.dim() == 4:  # (batch, num_objects, H, W)
-                mask = (mask_logits[0, 0] > 0).cpu().numpy().astype(np.uint8)
-            elif mask_logits.dim() == 3:  # (num_objects, H, W)
-                mask = (mask_logits[0] > 0).cpu().numpy().astype(np.uint8)
-            else:
-                mask = (mask_logits > 0).cpu().numpy().astype(np.uint8)
-            
-            # Resize mask to match display image if needed
-            if mask.shape[:2] != img_display.shape[:2]:
-                mask = cv2.resize(mask, (img_display.shape[1], img_display.shape[0]), interpolation=cv2.INTER_NEAREST)
-            
-            mask_color = np.zeros_like(img_display)
-            mask_color[:, :, 1] = 255  # green mask
-            mask_overlay = cv2.addWeighted(img_display, 0.7, mask_color * mask[..., None], 0.3, 0)
-            cv2.circle(mask_overlay, (x, y), 7, (0, 255, 0), -1)
-            cv2.imshow(window_name, mask_overlay)
+            # Show click on image
+            cv2.circle(img_display, (x, y), 7, (0, 255, 0), -1)
+            cv2.imshow(window_name, img_display)
     
     cv2.namedWindow(window_name)
     cv2.setMouseCallback(window_name, mouse_callback)
@@ -379,58 +137,259 @@ def main():
         return
     
     print(f"Selected {len(clicks)} points. Starting sequential processing...")
+    
+    # Step 1: Add points to first frame and get history embeddings
+    clicks_array = np.array(clicks, dtype=np.float32)
+    print("Adding points to first frame...")
+    history_embeddings = add_points(
+        model_predictor=model_predictor,
+        image=first_frame_bgr,
+        clicks=clicks_array,
+        obj_id=1,
+        device=device
+    )
+    print(f"Initialized with video dimensions: {history_embeddings['video_height']}x{history_embeddings['video_width']}")
+    print(f"Tracking {len(history_embeddings['obj_ids'])} object(s)")
+    
+    # Step 2: Process subsequent frames using propagate_next_frame
     average_time = 0
     frames = 0
-    import time
+    video_height = history_embeddings['video_height']
+    video_width = history_embeddings['video_width']
     
-    # Process frames sequentially
     for i in range(1, len(frame_names)):
         frame_path = os.path.join(args.video_dir, frame_names[i])
         print(f"Processing frame {i}: {frame_names[i]}")
         
-
         start_time = time.time()
         frame_image = cv2.imread(frame_path)
+        if frame_image is None:
+            print(f"  Warning: Could not load frame {i}")
+            continue
         
         # Propagate tracking to the new frame
-        video_segments = predictor.propagate_to_next_frame(frame_image)
+        masks = propagate_next_frame(
+            model_predictor=model_predictor,
+            history_embeddings=history_embeddings,
+            next_image=frame_image,
+            device=device
+        )
         
-        # Get the frame_idx from the return value
-        frame_idx = list(video_segments.keys())[0] if video_segments else None
-        
-        # Collect all masks for this frame
-        if frame_idx is not None and frame_idx in video_segments:
+        # Process and visualize results
+        if masks:
             frames += 1
-            combined_mask = np.zeros((predictor.video_height, predictor.video_width), dtype=np.uint8)
-            print(f"  Found {len(video_segments[frame_idx])} objects in video_segments for frame {frame_idx}")
-            for obj_id, mask in video_segments[frame_idx].items():
-                # mask is already (H, W) from the indexing fix above
+            combined_mask = np.zeros((video_height, video_width), dtype=np.uint8)
+            print(f"  Found {len(masks)} objects")
+            for obj_id, mask in masks.items():
+                # mask is already (H, W) boolean array
                 if mask.ndim > 2:
-                    # If there's an extra dimension, squeeze it
                     mask = mask.squeeze()
-                mask = (mask > 0.0).astype(np.uint8)
-                mask_sum = mask.sum()
+                mask_uint8 = mask.astype(np.uint8)
+                mask_sum = mask_uint8.sum()
                 print(f"  Object {obj_id}: mask shape={mask.shape}, non-zero pixels={mask_sum}")
-                combined_mask = np.logical_or(combined_mask, mask).astype(np.uint8)
+                combined_mask = np.logical_or(combined_mask, mask_uint8).astype(np.uint8)
             print(f"  Combined mask: non-zero pixels={combined_mask.sum()}")
             
             used_time = time.time() - start_time
             average_time += used_time
             print(f"Frame {i} processed in {used_time:.6f}s, average time: {average_time/frames:.6f}s")
+            
+            # Visualize
             kernel = np.ones((5, 5), np.uint8)
             mask_dilated = cv2.dilate(combined_mask, kernel, iterations=1)
-            frame_img = cv2.imread(frame_path)
-            frame_img = cv2.cvtColor(frame_img, cv2.COLOR_BGR2RGB)
-            mask_color = np.zeros_like(frame_img)
+            frame_img_rgb = cv2.cvtColor(frame_image, cv2.COLOR_BGR2RGB)
+            mask_color = np.zeros_like(frame_img_rgb)
             mask_color[:, :, 1] = 255  # green mask
-            mask_overlay = cv2.addWeighted(frame_img, 0.7, mask_color * mask_dilated[..., None], 0.3, 0)
+            mask_overlay = cv2.addWeighted(frame_img_rgb, 0.7, mask_color * mask_dilated[..., None], 0.3, 0)
             cv2.imshow(f"Sequential Frame", mask_overlay)
             cv2.waitKey(500)  # Display each frame for 500ms
         else:
-            print(f"  Warning: frame_idx {frame_idx} not found in video_segments. Keys: {list(video_segments.keys())}")
+            print(f"  Warning: No masks returned for frame {i}")
     
     cv2.destroyAllWindows()
     print("Sequential processing complete!")
+
+
+def add_points(
+    model_predictor: SAM2TopLayerPredictor,
+    image: np.ndarray,
+    clicks: np.ndarray,
+    obj_id: int = 1,
+    device: Optional[torch.device] = None,
+) -> Dict[str, Any]:
+    """
+    Add points to an image and return history embeddings for propagation.
+    
+    Args:
+        model_cfg: Path to model configuration file
+        checkpoint_path: Path to model checkpoint
+        image: cv2 image as numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
+        clicks: Array of click coordinates with shape (N, 2) where each row is (x, y)
+        obj_id: Object ID for tracking (default: 1)
+        device: Device to run inference on (if None, will auto-detect)
+        
+    Returns:
+        Dictionary containing history embeddings and state:
+        {
+            'video_height': int,
+            'video_width': int,
+            'obj_ids': list,
+            'cond_frame_outputs': dict,  # Conditioning frame outputs
+            'constants': dict,  # Cached constants
+            'obj_id_to_idx': dict,
+            'obj_idx_to_id': dict,
+            'next_frame_idx': int,
+        }
+    """
+    # Set up device if not provided
+    if device is None:
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+    # Create the top layer predictor
+    predictor = SAM2TopLayerPredictor(
+        model_predictor,
+        fill_hole_area=model_predictor.fill_hole_area,
+        non_overlap_masks=model_predictor.non_overlap_masks,
+        clear_non_cond_mem_around_input=model_predictor.clear_non_cond_mem_around_input,
+    )
+    
+    # Prepare points and labels
+    if clicks.ndim == 1:
+        clicks = clicks.reshape(-1, 2)
+    points = clicks.astype(np.float32)
+    labels = np.ones(len(clicks), dtype=np.int32)  # All positive clicks
+    
+    # Add points to the frame
+    frame_idx, obj_ids, mask_logits = predictor.add_new_points_or_box(
+        image=image,
+        obj_id=obj_id,
+        points=points,
+        labels=labels,
+        clear_old_points=True,
+        normalize_coords=True
+    )
+    
+    # Extract history embeddings (state needed for propagation)
+    history_embeddings = {
+        'video_height': predictor.video_height,
+        'video_width': predictor.video_width,
+        'obj_ids': predictor.obj_ids.copy(),
+        'cond_frame_outputs': {},  # Deep copy of conditioning frame outputs
+        'constants': {},  # Deep copy of constants
+        'obj_id_to_idx': dict(predictor.obj_id_to_idx),
+        'obj_idx_to_id': dict(predictor.obj_idx_to_id),
+        'next_frame_idx': predictor.next_frame_idx,
+        'image_size': predictor.image_size,
+    }
+    
+    # Deep copy conditioning frame outputs (they contain the actual embeddings)
+    for frame_idx_key, frame_output in predictor.output_dict["cond_frame_outputs"].items():
+        history_embeddings['cond_frame_outputs'][frame_idx_key] = {
+            'maskmem_features': frame_output.get('maskmem_features'),
+            'maskmem_pos_enc': frame_output.get('maskmem_pos_enc'),
+            'pred_masks': frame_output.get('pred_masks'),
+            'obj_ptr': frame_output.get('obj_ptr'),
+            'object_score_logits': frame_output.get('object_score_logits'),
+            'pred_masks_video_res': frame_output.get('pred_masks_video_res'),
+        }
+    
+    # Deep copy constants
+    for key, value in predictor.constants.items():
+        if isinstance(value, torch.Tensor):
+            history_embeddings['constants'][key] = value.clone()
+        elif isinstance(value, list):
+            history_embeddings['constants'][key] = [v.clone() if isinstance(v, torch.Tensor) else v for v in value]
+        else:
+            history_embeddings['constants'][key] = value
+    
+    return history_embeddings
+
+
+def propagate_next_frame(
+    model_predictor: SAM2TopLayerPredictor,
+    history_embeddings: Dict[str, Any],
+    next_image: np.ndarray,
+    device: Optional[torch.device] = None,
+) -> Dict[int, np.ndarray]:
+    """
+    Propagate tracking to the next frame using history embeddings.
+    
+    Args:
+        model_cfg: Path to model configuration file
+        checkpoint_path: Path to model checkpoint
+        history_embeddings: History embeddings dictionary from add_points()
+        next_image: Next frame image as numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
+        device: Device to run inference on (if None, will auto-detect)
+        
+    Returns:
+        Dictionary mapping object IDs to segmentation masks: {obj_id: mask}
+        where mask is a numpy array (H, W) with boolean values
+    """
+    # Set up device if not provided
+    if device is None:
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+       
+    # Create the top layer predictor
+    predictor = SAM2TopLayerPredictor(
+        model_predictor,
+        fill_hole_area=model_predictor.fill_hole_area,
+        non_overlap_masks=model_predictor.non_overlap_masks,
+        clear_non_cond_mem_around_input=model_predictor.clear_non_cond_mem_around_input,
+    )
+    
+    # Restore state from history embeddings
+    predictor.video_height = history_embeddings['video_height']
+    predictor.video_width = history_embeddings['video_width']
+    predictor.obj_ids = history_embeddings['obj_ids'].copy()
+    predictor.obj_id_to_idx = OrderedDict(history_embeddings['obj_id_to_idx'])
+    predictor.obj_idx_to_id = OrderedDict(history_embeddings['obj_idx_to_id'])
+    predictor.next_frame_idx = history_embeddings['next_frame_idx']
+    
+    # Restore constants
+    for key, value in history_embeddings['constants'].items():
+        if isinstance(value, torch.Tensor):
+            predictor.constants[key] = value.to(device)
+        elif isinstance(value, list):
+            predictor.constants[key] = [v.to(device) if isinstance(v, torch.Tensor) else v for v in value]
+        else:
+            predictor.constants[key] = value
+    
+    # Restore conditioning frame outputs
+    for frame_idx_key, frame_output in history_embeddings['cond_frame_outputs'].items():
+        restored_output = {}
+        for key, value in frame_output.items():
+            if value is not None and isinstance(value, torch.Tensor):
+                restored_output[key] = value.to(device)
+            else:
+                restored_output[key] = value
+        predictor.output_dict["cond_frame_outputs"][frame_idx_key] = restored_output
+    
+    # Update consolidated frame indices
+    predictor.consolidated_frame_inds["cond_frame_outputs"] = set(history_embeddings['cond_frame_outputs'].keys())
+    predictor.tracking_has_started = True
+    
+    # Propagate to next frame
+    frame_idx, obj_ids, mask_logits = predictor.propagate_frame(next_image)
+    
+    # Process mask_logits - shape is (batch, num_objects, H, W) or (num_objects, H, W)
+    video_segments = {}
+    batch_idx = 0
+    video_segments[frame_idx] = {
+        obj_id: (mask_logits[batch_idx, i] > 0.0).cpu().numpy()
+        for i, obj_id in enumerate(obj_ids)
+    }
+    
+    # Return only the segmentation masks for the current frame
+    return video_segments[frame_idx]
 
 
 if __name__ == "__main__":
