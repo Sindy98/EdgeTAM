@@ -388,9 +388,9 @@ def main():
         frame_path = os.path.join(args.video_dir, frame_names[i])
         print(f"Processing frame {i}: {frame_names[i]}")
         
-        # Load the frame image
-        frame_image = predictor.load_frame_image(frame_path)
+
         start_time = time.time()
+        frame_image = cv2.imread(frame_path)
         
         # Propagate tracking to the new frame
         video_segments = predictor.propagate_to_next_frame(frame_image)

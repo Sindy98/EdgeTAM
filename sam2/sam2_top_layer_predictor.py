@@ -74,13 +74,17 @@ class SAM2TopLayerPredictor:
         image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         
         # Resize to model's image size
-        image_resized = cv2.resize(image_rgb, (self.image_size, self.image_size))
+        # Use INTER_LINEAR for consistency (default, but explicit for clarity)
+        # Note: cv2.resize uses INTER_LINEAR by default, which is appropriate for upsampling
+        image_resized = cv2.resize(image_rgb, (self.image_size, self.image_size), interpolation=cv2.INTER_LINEAR)
         
-        # Convert to float and normalize to [0, 1]
+        # Convert to float32 and normalize to [0, 1] range
+        # This must be done before any other operations to preserve precision
         if image_resized.dtype == np.uint8:
             image_resized = image_resized.astype(np.float32) / 255.0
         else:
             raise RuntimeError(f"Unexpected image dtype: {image_resized.dtype}. Expected uint8.")
+       
         
         # Convert to CHW format
         image_chw = np.transpose(image_resized, (2, 0, 1))  # (3, H, W)
@@ -91,6 +95,7 @@ class SAM2TopLayerPredictor:
         image_normalized = (image_chw - img_mean) / img_std
         
         # Convert to torch tensor and move to device
+        # Explicitly ensure float32 dtype for precision consistency
         image_tensor = torch.from_numpy(image_normalized).float()
         image_tensor = image_tensor.to(self.device)
         
@@ -403,10 +408,12 @@ class SAM2TopLayerPredictor:
         Resize the object scores to the original video resolution (video_res_masks)
         and apply non-overlapping constraints for final output.
         """
-        any_res_masks = any_res_masks.to(self.device, non_blocking=True)
+        # Ensure masks are on the correct device and in float32 for precision
+        any_res_masks = any_res_masks.to(self.device, non_blocking=True).float()
         if any_res_masks.shape[-2:] == (self.video_height, self.video_width):
             video_res_masks = any_res_masks
         else:
+            # Use bilinear interpolation with align_corners=False for consistency
             video_res_masks = torch.nn.functional.interpolate(
                 any_res_masks,
                 size=(self.video_height, self.video_width),
