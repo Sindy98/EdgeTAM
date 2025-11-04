@@ -52,10 +52,9 @@ class SAM2VideoPredictor(SAM2Base):
         sam_model = build_sam2_video_predictor_hf(model_id, **kwargs)
         return sam_model
 
-    def _get_image_feature(self, inference_state, frame_idx, batch_size):
+    def _get_image_feature(self, images, device, batch_size):
         """Get image features for a specific frame."""
-        device = inference_state["device"]
-        image = inference_state["images"][-1].to(device).float().unsqueeze(0)
+        image = images[-1].to(device).float().unsqueeze(0)
         backbone_out = self.forward_image(image)
 
         # expand the features to have the same dimension as the number of objects
@@ -78,8 +77,13 @@ class SAM2VideoPredictor(SAM2Base):
 
     def _run_single_frame_inference(
         self,
-        inference_state,
-        output_dict,
+        images,
+        device,
+        storage_device,
+        num_frames,
+        constants,
+        cond_frame_outputs,
+        non_cond_frame_outputs,
         frame_idx,
         batch_size,
         is_init_cond_frame,
@@ -97,10 +101,17 @@ class SAM2VideoPredictor(SAM2Base):
             current_vision_feats,
             current_vision_pos_embeds,
             feat_sizes,
-        ) = self._get_image_feature(inference_state, frame_idx, batch_size)
+        ) = self._get_image_feature(images, device, batch_size)
 
         # point and mask should not appear as input simultaneously on the same frame
         assert point_inputs is None or mask_inputs is None
+        
+        # Build output_dict structure for track_step (compatibility layer)
+        output_dict = {
+            "cond_frame_outputs": cond_frame_outputs,
+            "non_cond_frame_outputs": non_cond_frame_outputs,
+        }
+        
         current_out = self.track_step(
             frame_idx=frame_idx,
             is_init_cond_frame=is_init_cond_frame,
@@ -110,14 +121,13 @@ class SAM2VideoPredictor(SAM2Base):
             point_inputs=point_inputs,
             mask_inputs=mask_inputs,
             output_dict=output_dict,
-            num_frames=inference_state["num_frames"],
+            num_frames=num_frames,
             track_in_reverse=reverse,
             run_mem_encoder=run_mem_encoder,
             prev_sam_mask_logits=prev_sam_mask_logits,
         )
 
         # optionally offload the output to CPU memory to save GPU space
-        storage_device = inference_state["storage_device"]
         maskmem_features = current_out["maskmem_features"]
         if maskmem_features is not None:
             maskmem_features = maskmem_features.to(torch.bfloat16)
@@ -130,7 +140,7 @@ class SAM2VideoPredictor(SAM2Base):
             )
         pred_masks = pred_masks_gpu.to(storage_device, non_blocking=True)
         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
-        maskmem_pos_enc = self._get_maskmem_pos_enc(inference_state, current_out)
+        maskmem_pos_enc = self._get_maskmem_pos_enc(constants, current_out)
         # object pointer is a small tensor, so we always keep it on GPU memory for fast access
         obj_ptr = current_out["obj_ptr"]
         object_score_logits = current_out["object_score_logits"]
@@ -146,7 +156,10 @@ class SAM2VideoPredictor(SAM2Base):
 
     def _run_memory_encoder(
         self,
-        inference_state,
+        images,
+        device,
+        storage_device,
+        constants,
         frame_idx,
         batch_size,
         high_res_masks,
@@ -160,7 +173,7 @@ class SAM2VideoPredictor(SAM2Base):
         """
         # Retrieve correct image features
         _, _, current_vision_feats, _, feat_sizes = self._get_image_feature(
-            inference_state, frame_idx, batch_size
+            images, device, batch_size
         )
         maskmem_features, maskmem_pos_enc = self._encode_new_memory(
             current_vision_feats=current_vision_feats,
@@ -171,21 +184,20 @@ class SAM2VideoPredictor(SAM2Base):
         )
 
         # optionally offload the output to CPU memory to save GPU space
-        storage_device = inference_state["storage_device"]
         maskmem_features = maskmem_features.to(torch.bfloat16)
         maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
         maskmem_pos_enc = self._get_maskmem_pos_enc(
-            inference_state, {"maskmem_pos_enc": maskmem_pos_enc}
+            constants, {"maskmem_pos_enc": maskmem_pos_enc}
         )
         return maskmem_features, maskmem_pos_enc
 
-    def _get_maskmem_pos_enc(self, inference_state, current_out):
+    def _get_maskmem_pos_enc(self, constants, current_out):
         """
         `maskmem_pos_enc` is the same across frames and objects, so we cache it as
         a constant in the inference session to reduce session storage size.
         """
-        model_constants = inference_state["constants"]
+        model_constants = constants
         # "out_maskmem_pos_enc" should be either a list of tensors or None
         out_maskmem_pos_enc = current_out["maskmem_pos_enc"]
         if out_maskmem_pos_enc is not None:
@@ -235,21 +247,18 @@ class SAM2VideoPredictor(SAM2Base):
         
         return constrained_masks
 
-    def _get_orig_video_res_output(self, inference_state, any_res_masks):
+    def _get_orig_video_res_output(self, device, video_height, video_width, any_res_masks):
         """
         Resize the object scores to the original video resolution (video_res_masks)
         and apply non-overlapping constraints for final output.
         """
-        device = inference_state["device"]
-        video_H = inference_state["video_height"]
-        video_W = inference_state["video_width"]
         any_res_masks = any_res_masks.to(device, non_blocking=True)
-        if any_res_masks.shape[-2] == video_H and any_res_masks.shape[-1] == video_W:
+        if any_res_masks.shape[-2] == video_height and any_res_masks.shape[-1] == video_width:
             video_res_masks = any_res_masks
         else:
             video_res_masks = torch.nn.functional.interpolate(
                 any_res_masks,
-                size=(video_H, video_W),
+                size=(video_height, video_width),
                 mode="bilinear",
                 align_corners=False,
             )
@@ -257,7 +266,24 @@ class SAM2VideoPredictor(SAM2Base):
 
     def add_new_points_or_box(
         self,
-        inference_state,
+        images,
+        device,
+        storage_device,
+        num_frames,
+        video_height,
+        video_width,
+        constants,
+        point_inputs_per_obj,
+        mask_inputs_per_obj,
+        obj_id_to_idx,
+        obj_idx_to_id,
+        obj_ids,
+        output_dict,
+        output_dict_per_obj,
+        temp_output_dict_per_obj,
+        consolidated_frame_inds,
+        frames_already_tracked,
+        tracking_has_started,
         frame_idx,
         obj_id,
         points=None,
@@ -270,20 +296,25 @@ class SAM2VideoPredictor(SAM2Base):
         Add new points or box to a frame and run inference.
         This is the main entry point for adding user interactions.
         """
-        # Process input points/box
+        # Get object index first (this will create it if needed)
+        obj_idx = self._obj_id_to_idx(obj_id_to_idx, obj_idx_to_id, obj_ids,
+                                     output_dict_per_obj, temp_output_dict_per_obj,
+                                     point_inputs_per_obj, mask_inputs_per_obj,
+                                     tracking_has_started, obj_id)
+        
+        # Now process input points/box (obj_idx is guaranteed to exist)
         point_inputs = self._process_points_or_box(
-            inference_state, frame_idx, obj_id, points, labels, 
-            clear_old_points, normalize_coords, box
+            point_inputs_per_obj, mask_inputs_per_obj,
+            obj_idx, device, video_height, video_width,
+            frame_idx, points, labels, clear_old_points, normalize_coords, box
         )
         
         # Determine if this is an initial conditioning frame
-        is_init_cond_frame = frame_idx not in inference_state["frames_already_tracked"]
-        reverse = False if is_init_cond_frame else inference_state["frames_already_tracked"][frame_idx]["reverse"]
+        is_init_cond_frame = frame_idx not in frames_already_tracked
+        reverse = False if is_init_cond_frame else frames_already_tracked[frame_idx]["reverse"]
         
-        # Get object index
-        obj_idx = self._obj_id_to_idx(inference_state, obj_id)
-        obj_output_dict = inference_state["output_dict_per_obj"][obj_idx]
-        obj_temp_output_dict = inference_state["temp_output_dict_per_obj"][obj_idx]
+        obj_output_dict = output_dict_per_obj[obj_idx]
+        obj_temp_output_dict = temp_output_dict_per_obj[obj_idx]
         
         # Determine if this is a conditioning frame
         is_cond = is_init_cond_frame or self.add_all_frames_to_correct_as_cond
@@ -298,7 +329,6 @@ class SAM2VideoPredictor(SAM2Base):
                 prev_out = obj_output_dict["non_cond_frame_outputs"].get(frame_idx)
 
         if prev_out is not None and prev_out["pred_masks"] is not None:
-            device = inference_state["device"]
             prev_sam_mask_logits = prev_out["pred_masks"].to(device, non_blocking=True)
             prev_sam_mask_logits = torch.clamp(prev_sam_mask_logits, -32.0, 32.0)
         
@@ -306,8 +336,13 @@ class SAM2VideoPredictor(SAM2Base):
         # For conditioning frames, we need to run the memory encoder to generate maskmem_features
         run_mem_encoder = is_cond
         current_out, _ = self._run_single_frame_inference(
-            inference_state=inference_state,
-            output_dict=obj_output_dict,
+            images=images,
+            device=device,
+            storage_device=storage_device,
+            num_frames=num_frames,
+            constants=constants,
+            cond_frame_outputs=obj_output_dict["cond_frame_outputs"],
+            non_cond_frame_outputs=obj_output_dict["non_cond_frame_outputs"],
             frame_idx=frame_idx,
             batch_size=1,
             is_init_cond_frame=is_init_cond_frame,
@@ -322,14 +357,36 @@ class SAM2VideoPredictor(SAM2Base):
         obj_temp_output_dict[storage_key][frame_idx] = current_out
         
         # Consolidate temporary outputs into the main output_dict
-        self._consolidate_and_store_output(inference_state, frame_idx, is_cond, current_out)
+        self._consolidate_and_store_output(
+            output_dict, output_dict_per_obj, consolidated_frame_inds,
+            device, video_height, video_width, num_frames,
+            frame_idx, is_cond, current_out
+        )
+        
+        # Update frames_already_tracked
+        frames_already_tracked[frame_idx] = {
+            "reverse": reverse,
+            "obj_ids": [obj_id]
+        }
         
         # Return the processed output
-        return self._process_output(inference_state, frame_idx, is_cond, current_out)
+        return self._process_output(obj_ids, device, video_height, video_width, frame_idx, is_cond, current_out)
 
     def propagate_in_video(
         self,
-        inference_state,
+        images,
+        device,
+        storage_device,
+        num_frames,
+        video_height,
+        video_width,
+        constants,
+        output_dict,
+        output_dict_per_obj,
+        obj_ids,
+        obj_idx_to_id,
+        consolidated_frame_inds,
+        tracking_has_started,
         start_frame_idx=None,
         max_frame_num_to_track=None,
         reverse=False,
@@ -338,13 +395,7 @@ class SAM2VideoPredictor(SAM2Base):
         Propagate the input points across frames to track in the entire video.
         This is the main entry point for video propagation.
         """
-        # Prepare inference state
-        self._propagate_in_video_preflight(inference_state)
-
-        output_dict = inference_state["output_dict"]
-        obj_ids = inference_state["obj_ids"]
-        num_frames = inference_state["num_frames"]
-        batch_size = self._get_obj_num(inference_state)
+        batch_size = len(obj_idx_to_id)
         
         if len(output_dict["cond_frame_outputs"]) == 0:
             raise RuntimeError("No points are provided; please add points first")
@@ -352,8 +403,13 @@ class SAM2VideoPredictor(SAM2Base):
         # Run propagation for each frame
         for frame_idx in range(1, num_frames):
             current_out, pred_masks = self._run_single_frame_inference(
-                inference_state=inference_state,
-                output_dict=output_dict,
+                images=images,
+                device=device,
+                storage_device=storage_device,
+                num_frames=num_frames,
+                constants=constants,
+                cond_frame_outputs=output_dict["cond_frame_outputs"],
+                non_cond_frame_outputs=output_dict["non_cond_frame_outputs"],
                 frame_idx=frame_idx,
                 batch_size=batch_size,
                 is_init_cond_frame=False,
@@ -375,7 +431,7 @@ class SAM2VideoPredictor(SAM2Base):
             
             # Add video resolution masks
             _, video_res_masks = self._get_orig_video_res_output(
-                inference_state, pred_masks
+                device, video_height, video_width, pred_masks
             )
             consolidated_out["pred_masks_video_res"] = video_res_masks
             
@@ -383,35 +439,40 @@ class SAM2VideoPredictor(SAM2Base):
             output_dict[storage_key][frame_idx] = consolidated_out
             
             # Update consolidated frame indices
-            inference_state["consolidated_frame_inds"][storage_key].add(frame_idx)
+            consolidated_frame_inds[storage_key].add(frame_idx)
             
             # Store per-object slices
-            self._add_output_per_object(inference_state, frame_idx, consolidated_out, storage_key)
+            self._add_output_per_object(output_dict_per_obj, batch_size, frame_idx, consolidated_out, storage_key)
 
             yield frame_idx, obj_ids, video_res_masks
 
     # Helper methods for the main functions
-    def _obj_id_to_idx(self, inference_state, obj_id):
+    def _obj_id_to_idx(self, obj_id_to_idx, obj_idx_to_id, obj_ids,
+                      output_dict_per_obj, temp_output_dict_per_obj,
+                      point_inputs_per_obj, mask_inputs_per_obj,
+                      tracking_has_started, obj_id):
         """Map client-side object id to model-side object index."""
-        obj_idx = inference_state["obj_id_to_idx"].get(obj_id, None)
+        obj_idx = obj_id_to_idx.get(obj_id, None)
         if obj_idx is not None:
             return obj_idx
 
         # This is a new object id not sent to the server before
-        allow_new_object = not inference_state["tracking_has_started"]
+        allow_new_object = not tracking_has_started
         if allow_new_object:
-            obj_idx = len(inference_state["obj_id_to_idx"])
-            inference_state["obj_id_to_idx"][obj_id] = obj_idx
-            inference_state["obj_idx_to_id"][obj_idx] = obj_id
-            inference_state["obj_ids"] = list(inference_state["obj_id_to_idx"])
+            obj_idx = len(obj_id_to_idx)
+            obj_id_to_idx[obj_id] = obj_idx
+            obj_idx_to_id[obj_idx] = obj_id
+            obj_ids[:] = list(obj_id_to_idx.keys())
             # set up input and output structures for this object
-            inference_state["point_inputs_per_obj"][obj_idx] = {}
-            inference_state["mask_inputs_per_obj"][obj_idx] = {}
-            inference_state["output_dict_per_obj"][obj_idx] = {
+            if obj_idx not in point_inputs_per_obj:
+                point_inputs_per_obj[obj_idx] = {}
+            if obj_idx not in mask_inputs_per_obj:
+                mask_inputs_per_obj[obj_idx] = {}
+            output_dict_per_obj[obj_idx] = {
                 "cond_frame_outputs": {},
                 "non_cond_frame_outputs": {},
             }
-            inference_state["temp_output_dict_per_obj"][obj_idx] = {
+            temp_output_dict_per_obj[obj_idx] = {
                 "cond_frame_outputs": {},
                 "non_cond_frame_outputs": {},
             }
@@ -419,19 +480,19 @@ class SAM2VideoPredictor(SAM2Base):
         else:
             raise RuntimeError(
                 f"Cannot add new object id {obj_id} after tracking starts. "
-                f"All existing object ids: {inference_state['obj_ids']}. "
+                f"All existing object ids: {obj_ids}. "
                 f"Please call 'reset_state' to restart from scratch."
             )
 
-    def _get_obj_num(self, inference_state):
-        """Get the total number of unique object ids received so far in this session."""
-        return len(inference_state["obj_idx_to_id"])
-
     def _process_points_or_box(
         self,
-        inference_state,
+        point_inputs_per_obj,
+        mask_inputs_per_obj,
+        obj_idx,
+        device,
+        video_height,
+        video_width,
         frame_idx,
-        obj_id,
         points=None,
         labels=None,
         clear_old_points=True,
@@ -439,9 +500,14 @@ class SAM2VideoPredictor(SAM2Base):
         box=None,
     ):
         """Process points or box input for a frame."""
-        obj_idx = self._obj_id_to_idx(inference_state, obj_id)
-        point_inputs_per_frame = inference_state["point_inputs_per_obj"][obj_idx]
-        mask_inputs_per_frame = inference_state["mask_inputs_per_obj"][obj_idx]
+        # Ensure point_inputs_per_obj and mask_inputs_per_obj have entries for this obj_idx
+        if obj_idx not in point_inputs_per_obj:
+            point_inputs_per_obj[obj_idx] = {}
+        if obj_idx not in mask_inputs_per_obj:
+            mask_inputs_per_obj[obj_idx] = {}
+            
+        point_inputs_per_frame = point_inputs_per_obj[obj_idx]
+        mask_inputs_per_frame = mask_inputs_per_obj[obj_idx]
 
         if (points is not None) != (labels is not None):
             raise ValueError("points and labels must be provided together")
@@ -469,15 +535,14 @@ class SAM2VideoPredictor(SAM2Base):
                     "box prompt must be provided before any point prompt "
                     "(please use clear_old_points=True instead)"
                 )
-            if inference_state["tracking_has_started"]:
-                warnings.warn(
-                    "You are adding a box after tracking starts. SAM 2 may not always be "
-                    "able to incorporate a box prompt for *refinement*. If you intend to "
-                    "use box prompt as an *initial* input before tracking, please call "
-                    "'reset_state' on the inference state to restart from scratch.",
-                    category=UserWarning,
-                    stacklevel=2,
-                )
+            warnings.warn(
+                "You are adding a box after tracking starts. SAM 2 may not always be "
+                "able to incorporate a box prompt for *refinement*. If you intend to "
+                "use box prompt as an *initial* input before tracking, please call "
+                "'reset_state' to restart from scratch.",
+                category=UserWarning,
+                stacklevel=2,
+            )
             if not isinstance(box, torch.Tensor):
                 box = torch.tensor(box, dtype=torch.float32, device=points.device)
             box_coords = box.reshape(1, 2, 2)
@@ -487,13 +552,11 @@ class SAM2VideoPredictor(SAM2Base):
             labels = torch.cat([box_labels, labels], dim=1)
 
         if normalize_coords:
-            video_H = inference_state["video_height"]
-            video_W = inference_state["video_width"]
-            points = points / torch.tensor([video_W, video_H]).to(points.device)
+            points = points / torch.tensor([video_width, video_height]).to(points.device)
         # scale the (normalized) coordinates by the model's internal image size
         points = points * self.image_size
-        points = points.to(inference_state["device"])
-        labels = labels.to(inference_state["device"])
+        points = points.to(device)
+        labels = labels.to(device)
 
         if not clear_old_points:
             point_inputs = point_inputs_per_frame.get(frame_idx, None)
@@ -506,13 +569,12 @@ class SAM2VideoPredictor(SAM2Base):
         
         return point_inputs
 
-    def _consolidate_and_store_output(self, inference_state, frame_idx, is_cond, current_out):
+    def _consolidate_and_store_output(self, output_dict, output_dict_per_obj, consolidated_frame_inds,
+                                     device, video_height, video_width, num_frames,
+                                     frame_idx, is_cond, current_out):
         """Consolidate temporary outputs and store them in the main output_dict."""
         # Get the storage key
         storage_key = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
-        
-        # Create a consolidated output for this frame
-        batch_size = self._get_obj_num(inference_state)
         
         # Initialize consolidated output
         consolidated_out = {
@@ -525,23 +587,22 @@ class SAM2VideoPredictor(SAM2Base):
         
         # Add video resolution masks
         _, video_res_masks = self._get_orig_video_res_output(
-            inference_state, current_out["pred_masks"]
+            device, video_height, video_width, current_out["pred_masks"]
         )
         consolidated_out["pred_masks_video_res"] = video_res_masks
         
         # Store in the main output_dict
-        inference_state["output_dict"][storage_key][frame_idx] = consolidated_out
+        output_dict[storage_key][frame_idx] = consolidated_out
         
         # Update consolidated frame indices
-        inference_state["consolidated_frame_inds"][storage_key].add(frame_idx)
+        consolidated_frame_inds[storage_key].add(frame_idx)
         
         # Store per-object slices in output_dict_per_obj
-        self._add_output_per_object(inference_state, frame_idx, consolidated_out, storage_key)
+        batch_size = len(output_dict_per_obj)
+        self._add_output_per_object(output_dict_per_obj, batch_size, frame_idx, consolidated_out, storage_key)
 
-    def _add_output_per_object(self, inference_state, frame_idx, consolidated_out, storage_key):
+    def _add_output_per_object(self, output_dict_per_obj, batch_size, frame_idx, consolidated_out, storage_key):
         """Split consolidated output into per-object slices and store them."""
-        output_dict_per_obj = inference_state["output_dict_per_obj"]
-        batch_size = self._get_obj_num(inference_state)
         
         for obj_idx in range(batch_size):
             if obj_idx not in output_dict_per_obj:
@@ -571,19 +632,11 @@ class SAM2VideoPredictor(SAM2Base):
             # Store in per-object output dict
             output_dict_per_obj[obj_idx][storage_key][frame_idx] = obj_out
 
-    def _process_output(self, inference_state, frame_idx, is_cond, current_out):
+    def _process_output(self, obj_ids, device, video_height, video_width, frame_idx, is_cond, current_out):
         """Process the output from inference."""
         # This would include consolidating outputs, resizing to video resolution, etc.
         # For now, return a simplified version
-        obj_ids = inference_state["obj_ids"]
         _, video_res_masks = self._get_orig_video_res_output(
-            inference_state, current_out["pred_masks"]
+            device, video_height, video_width, current_out["pred_masks"]
         )
         return frame_idx, obj_ids, video_res_masks
-
-    def _propagate_in_video_preflight(self, inference_state):
-        """Prepare inference_state and consolidate temporary outputs before tracking."""
-        # This would include all the preflight logic from the original implementation
-        # For brevity, I'm including a simplified version
-        inference_state["tracking_has_started"] = True
-        # Additional preflight logic would go here...

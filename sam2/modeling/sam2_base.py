@@ -574,14 +574,18 @@ class SAM2Base(torch.nn.Module):
             for t_pos, prev in t_pos_and_prevs:
                 if prev is None:
                     continue  # skip padding frames
-                # "maskmem_features" might have been offloaded to CPU in demo use cases,
-                # so we load it back to GPU (it's a no-op if it's already on GPU).
+                # "maskmem_features" might be None or might have been offloaded to CPU in demo use cases,
+                # so we need to check and load it back to GPU (it's a no-op if it's already on GPU).
+                if prev.get("maskmem_features") is None:
+                    continue  # skip frames without memory features
                 feats = prev["maskmem_features"].to(device, non_blocking=True)
                 if feats.ndim == 3:  # (B, HW, C) because of spatial perceiver
                     to_cat_memory.append(feats.permute(1, 0, 2))
                 else:  # (B, C, H, W)
                     to_cat_memory.append(feats.flatten(2).permute(2, 0, 1))
                 # Spatial positional encoding (it might have been offloaded to CPU in eval)
+                if prev.get("maskmem_pos_enc") is None or len(prev["maskmem_pos_enc"]) == 0:
+                    continue  # skip if no positional encoding
                 maskmem_enc = prev["maskmem_pos_enc"][-1].to(device)
                 if maskmem_enc.ndim == 3:  # (B, HW, C) because of spatial perceiver
                     maskmem_enc = maskmem_enc.permute(1, 0, 2)

@@ -8,6 +8,7 @@ import warnings
 from collections import OrderedDict
 import torch
 import numpy as np
+import cv2
 from sam2.modeling.sam2_base import NO_OBJ_SCORE
 from sam2.utils.misc import concat_points, load_video_frames
 
@@ -54,6 +55,47 @@ class SAM2TopLayerPredictor:
         
         # Initialize state variables (replaces inference_state dictionary)
         self.reset_state()
+    
+    def _process_cv2_image(self, image):
+        """
+        Process a cv2 image (numpy array) to torch tensor format.
+        
+        Args:
+            image: numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
+            
+        Returns:
+            torch.Tensor: Processed image in CHW format, normalized with ImageNet stats
+            int: Original image height
+            int: Original image width
+        """
+        # Store original dimensions
+        original_height, original_width = image.shape[:2]
+        
+        # Convert BGR to RGB
+        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        
+        # Resize to model's image size
+        image_resized = cv2.resize(image_rgb, (self.image_size, self.image_size))
+        
+        # Convert to float and normalize to [0, 1]
+        if image_resized.dtype == np.uint8:
+            image_resized = image_resized.astype(np.float32) / 255.0
+        else:
+            raise RuntimeError(f"Unexpected image dtype: {image_resized.dtype}. Expected uint8.")
+        
+        # Convert to CHW format
+        image_chw = np.transpose(image_resized, (2, 0, 1))  # (3, H, W)
+        
+        # Apply ImageNet normalization
+        img_mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, np.newaxis, np.newaxis]
+        img_std = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, np.newaxis, np.newaxis]
+        image_normalized = (image_chw - img_mean) / img_std
+        
+        # Convert to torch tensor and move to device
+        image_tensor = torch.from_numpy(image_normalized).float()
+        image_tensor = image_tensor.to(self.device)
+        
+        return image_tensor, original_height, original_width
     
     def reset_state(self):
         """Reset all state variables to initial values."""
@@ -120,55 +162,11 @@ class SAM2TopLayerPredictor:
             self.storage_device = self.device
        
 
-    def _get_inference_state_dict(self):
-        """Create a dictionary view of the state for compatibility with model_predictor."""
-        return {
-            "images": self.images,
-            "num_frames": self.num_frames,
-            "offload_video_to_cpu": self.offload_video_to_cpu,
-            "offload_state_to_cpu": self.offload_state_to_cpu,
-            "video_height": self.video_height,
-            "video_width": self.video_width,
-            "device": self.device,
-            "storage_device": self.storage_device,
-            "point_inputs_per_obj": self.point_inputs_per_obj,
-            "mask_inputs_per_obj": self.mask_inputs_per_obj,
-            "cached_features": self.cached_features,
-            "constants": self.constants,
-            "obj_id_to_idx": self.obj_id_to_idx,
-            "obj_idx_to_id": self.obj_idx_to_id,
-            "obj_ids": self.obj_ids,
-            "output_dict": self.output_dict,
-            "output_dict_per_obj": self.output_dict_per_obj,
-            "temp_output_dict_per_obj": self.temp_output_dict_per_obj,
-            "consolidated_frame_inds": self.consolidated_frame_inds,
-            "tracking_has_started": self.tracking_has_started,
-            "frames_already_tracked": self.frames_already_tracked,
-        }
-    
-    def _sync_state_from_dict(self, state_dict):
-        """Update instance variables from a state dictionary."""
-        # Since the dict contains references to the same objects (lists, dicts, tensors),
-        # most modifications are already reflected. However, we need to ensure that
-        # any reassignments or new keys are properly synced.
-        # The dict is created with references, so modifications to mutable objects
-        # are already reflected. This is mainly for completeness and future-proofing.
-        
-        # Sync primitive values that might be reassigned
-        self.num_frames = state_dict["num_frames"]
-        self.tracking_has_started = state_dict["tracking_has_started"]
-        
-        # Ensure all dictionaries and lists are properly referenced
-        # (They should already be, but this ensures consistency)
-        if state_dict["images"] is not self.images:
-            self.images = state_dict["images"]
-        if state_dict["obj_ids"] is not self.obj_ids:
-            self.obj_ids = state_dict["obj_ids"]
 
     @torch.inference_mode()
     def add_new_points_or_box(
         self,
-        frame_idx,
+        image,
         obj_id,
         points=None,
         labels=None,
@@ -181,7 +179,7 @@ class SAM2TopLayerPredictor:
         This is one of the two main methods of the top layer predictor.
         
         Args:
-            frame_idx: Index of the frame to add points/box to
+            image: cv2 image as numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
             obj_id: Object ID for the points/box
             points: Point coordinates (optional)
             labels: Point labels (optional)
@@ -192,12 +190,40 @@ class SAM2TopLayerPredictor:
         Returns:
             tuple: (frame_idx, obj_ids, video_res_masks)
         """
-        # Create dict view for model_predictor (which still expects dict)
-        inference_state = self._get_inference_state_dict()
-        # Delegate to the model predictor's add_new_points_or_box method
+        # Process cv2 image to torch tensor
+        image_tensor, original_height, original_width = self._process_cv2_image(image)
+        
+        # Update video dimensions if not set or if this is the first frame
+        if self.video_height is None or self.video_width is None:
+            self.video_height = original_height
+            self.video_width = original_width
+        
+        # Add batch dimension for sequence format (1, 3, H, W)
+        image_seq = image_tensor.unsqueeze(0)
+        
+        # Set num_frames to 1 for single frame processing
+        num_frames = 1
+        
         result = self.model_predictor.add_new_points_or_box(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
+            images=image_seq,
+            device=self.device,
+            storage_device=self.storage_device,
+            num_frames=num_frames,
+            video_height=self.video_height,
+            video_width=self.video_width,
+            constants=self.constants,
+            point_inputs_per_obj=self.point_inputs_per_obj,
+            mask_inputs_per_obj=self.mask_inputs_per_obj,
+            obj_id_to_idx=self.obj_id_to_idx,
+            obj_idx_to_id=self.obj_idx_to_id,
+            obj_ids=self.obj_ids,
+            output_dict=self.output_dict,
+            output_dict_per_obj=self.output_dict_per_obj,
+            temp_output_dict_per_obj=self.temp_output_dict_per_obj,
+            consolidated_frame_inds=self.consolidated_frame_inds,
+            frames_already_tracked=self.frames_already_tracked,
+            tracking_has_started=self.tracking_has_started,
+            frame_idx=0,
             obj_id=obj_id,
             points=points,
             labels=labels,
@@ -205,8 +231,6 @@ class SAM2TopLayerPredictor:
             normalize_coords=normalize_coords,
             box=box,
         )
-        # Sync back any state changes
-        self._sync_state_from_dict(inference_state)
         return result
 
     @torch.inference_mode()
@@ -228,17 +252,27 @@ class SAM2TopLayerPredictor:
         Yields:
             tuple: (frame_idx, obj_ids, video_res_masks) for each frame
         """
-        # Create dict view for model_predictor (which still expects dict)
-        inference_state = self._get_inference_state_dict()
-        # Delegate to the model predictor's propagate_in_video method
+        # Pass state directly to model_predictor
         for result in self.model_predictor.propagate_in_video(
-            inference_state=inference_state,
+            images=self.images,
+            device=self.device,
+            storage_device=self.storage_device,
+            num_frames=self.num_frames,
+            video_height=self.video_height,
+            video_width=self.video_width,
+            constants=self.constants,
+            output_dict=self.output_dict,
+            output_dict_per_obj=self.output_dict_per_obj,
+            obj_ids=self.obj_ids,
+            obj_idx_to_id=self.obj_idx_to_id,
+            consolidated_frame_inds=self.consolidated_frame_inds,
+            tracking_has_started=self.tracking_has_started,
             start_frame_idx=start_frame_idx,
             max_frame_num_to_track=max_frame_num_to_track,
             reverse=reverse,
         ):
-            # Sync back any state changes after each frame
-            self._sync_state_from_dict(inference_state)
+            # Update tracking_has_started since propagate modifies it
+            self.tracking_has_started = True
             yield result
 
 

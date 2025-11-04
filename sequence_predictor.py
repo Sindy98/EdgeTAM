@@ -135,7 +135,7 @@ class SequentialPredictor:
         
         return self.current_frame_idx
     
-    def add_points_to_frame(self, frame_idx: int, obj_id: int, points: np.ndarray, 
+    def add_points_to_frame(self, image, obj_id: int, points: np.ndarray, 
                            labels: np.ndarray) -> Tuple[int, list, torch.Tensor]:
         """
         Add points to a specific frame for object tracking.
@@ -149,15 +149,10 @@ class SequentialPredictor:
         Returns:
             Tuple of (frame_idx, obj_ids, mask_logits)
         """
-        if self.predictor.images is None:
-            raise RuntimeError("Must initialize with first frame before adding points")
-            
-        if frame_idx >= self.predictor.num_frames:
-            raise ValueError(f"Frame index {frame_idx} exceeds available frames")
         
         # Use the predictor's add_new_points_or_box method
         return self.predictor.add_new_points_or_box(
-            frame_idx=frame_idx,
+            image=image,
             obj_id=obj_id,
             points=points,
             labels=labels,
@@ -392,7 +387,7 @@ def main():
             
             # Add points to the first frame
             frame_idx, obj_ids, mask_logits = predictor.add_points_to_frame(
-                frame_idx=0, obj_id=1, points=points, labels=labels
+                img_display, obj_id=1, points=points, labels=labels
             )
             
             # Show mask result
