@@ -9,8 +9,7 @@ from collections import OrderedDict
 import torch
 import numpy as np
 import cv2
-from sam2.modeling.sam2_base import NO_OBJ_SCORE
-from sam2.utils.misc import concat_points, load_video_frames
+from sam2.utils.misc import concat_points
 
 
 class SAM2TopLayerPredictor:
@@ -111,7 +110,6 @@ class SAM2TopLayerPredictor:
         # Input tracking
         self.point_inputs_per_obj = {}
         self.mask_inputs_per_obj = {}
-        self.cached_features = {}
         
         # Constants (values that don't change across frames)
         self.constants = {}
@@ -136,32 +134,8 @@ class SAM2TopLayerPredictor:
         }
         self.tracking_has_started = False
         self.frames_already_tracked = {}
+        self.next_frame_idx = 1  # Track next frame index for propagation
     
-    def initialize_state(self, images, video_height=None, video_width=None, 
-                        offload_video_to_cpu=False, offload_state_to_cpu=False):
-        """
-        Initialize the state with video frames.
-        
-        Args:
-            images: Tensor of images (N, 3, H, W)
-            video_height: Original video height
-            video_width: Original video width
-            offload_video_to_cpu: Whether to offload video to CPU
-            offload_state_to_cpu: Whether to offload state to CPU
-        """
-        self.reset_state()
-        self.images = images.to(self.device) if isinstance(images, torch.Tensor) else images
-        self.num_frames = len(self.images)
-        self.video_height = video_height if video_height is not None else images.shape[-2]
-        self.video_width = video_width if video_width is not None else images.shape[-1]
-        self.offload_video_to_cpu = offload_video_to_cpu
-        self.offload_state_to_cpu = offload_state_to_cpu
-        if offload_state_to_cpu:
-            self.storage_device = torch.device("cpu")
-        else:
-            self.storage_device = self.device
-       
-
 
     @torch.inference_mode()
     def add_new_points_or_box(
@@ -231,8 +205,105 @@ class SAM2TopLayerPredictor:
             normalize_coords=normalize_coords,
             box=box,
         )
+        
+        # Reset next_frame_idx after adding points (frame 0 is the conditioning frame)
+        self.next_frame_idx = 1
+        
         return result
 
+    @torch.inference_mode()
+    def propagate_frame(self, image):
+        """
+        Propagate tracking to a single frame using stored embeddings from add_points.
+        This method processes one frame at a time using the current image and stored memory.
+        
+        Args:
+            image: cv2 image as numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
+            
+        Returns:
+            tuple: (frame_idx, obj_ids, video_res_masks)
+        """
+        # Check that we have conditioning frames (from add_points)
+        if len(self.output_dict["cond_frame_outputs"]) == 0:
+            raise RuntimeError("No points are provided; please call add_new_points_or_box first")
+        
+        # Process cv2 image to torch tensor
+        image_tensor, original_height, original_width = self._process_cv2_image(image)
+        
+        # Update video dimensions if not set
+        if self.video_height is None or self.video_width is None:
+            self.video_height = original_height
+            self.video_width = original_width
+        
+        # Add batch dimension for sequence format (1, 3, H, W)
+        image_seq = image_tensor.unsqueeze(0)
+        
+        # Use the next frame index
+        frame_idx = self.next_frame_idx
+        
+        # Get batch size from number of tracked objects
+        batch_size = len(self.obj_idx_to_id)
+        if batch_size == 0:
+            raise RuntimeError("No objects to track")
+        
+        # Run single frame inference using stored embeddings
+        current_out, pred_masks = self.model_predictor._run_single_frame_inference(
+            images=image_seq,
+            device=self.device,
+            storage_device=self.storage_device,
+            num_frames=frame_idx + 1,  # Total frames processed so far
+            constants=self.constants,
+            cond_frame_outputs=self.output_dict["cond_frame_outputs"],
+            non_cond_frame_outputs=self.output_dict["non_cond_frame_outputs"],
+            frame_idx=frame_idx,
+            batch_size=batch_size,
+            is_init_cond_frame=False,
+            point_inputs=None,
+            mask_inputs=None,
+            reverse=False,
+            run_mem_encoder=True,
+        )
+        
+        # Store the output in the main output_dict
+        storage_key = "non_cond_frame_outputs"  # Propagation frames are non-conditioning
+        consolidated_out = {
+            "maskmem_features": current_out["maskmem_features"],
+            "maskmem_pos_enc": current_out["maskmem_pos_enc"],
+            "pred_masks": current_out["pred_masks"],
+            "obj_ptr": current_out["obj_ptr"],
+            "object_score_logits": current_out["object_score_logits"],
+        }
+        
+        # Add video resolution masks (use GPU version for computation)
+        pred_masks_gpu = pred_masks.to(self.device, non_blocking=True)
+        _, video_res_masks = self._get_orig_video_res_output(
+            pred_masks_gpu
+        )
+        consolidated_out["pred_masks_video_res"] = video_res_masks
+        
+        # Store in the main output_dict
+        self.output_dict[storage_key][frame_idx] = consolidated_out
+        
+        # Update consolidated frame indices
+        self.consolidated_frame_inds[storage_key].add(frame_idx)
+        
+        # Store per-object slices
+        self.model_predictor._add_output_per_object(
+            self.output_dict_per_obj, batch_size, frame_idx, consolidated_out, storage_key
+        )
+        
+        # Update tracking state
+        self.tracking_has_started = True
+        self.frames_already_tracked[frame_idx] = {
+            "reverse": False,
+            "obj_ids": self.obj_ids.copy()
+        }
+        
+        # Increment frame index for next call
+        self.next_frame_idx += 1
+        
+        return frame_idx, self.obj_ids, video_res_masks
+    
     @torch.inference_mode()
     def propagate_in_video(
         self,
@@ -241,8 +312,9 @@ class SAM2TopLayerPredictor:
         reverse=False,
     ):
         """
-        Propagate the input points across frames to track in the entire video.
-        This is one of the two main methods of the top layer predictor.
+        Legacy method: Propagate the input points across frames to track in the entire video.
+        This method is kept for backward compatibility but requires self.images.
+        For new code, use propagate_frame() instead which processes frames one at a time.
         
         Args:
             start_frame_idx: Starting frame index for propagation (optional)
@@ -252,6 +324,12 @@ class SAM2TopLayerPredictor:
         Yields:
             tuple: (frame_idx, obj_ids, video_res_masks) for each frame
         """
+        if self.images is None:
+            raise RuntimeError(
+                "propagate_in_video requires self.images. Use propagate_frame() instead "
+                "for frame-by-frame processing with cv2 images."
+            )
+        
         # Pass state directly to model_predictor
         for result in self.model_predictor.propagate_in_video(
             images=self.images,
@@ -336,32 +414,6 @@ class SAM2TopLayerPredictor:
                 align_corners=False,
             )
         return any_res_masks, video_res_masks
-
-    def _add_output_per_object(self, frame_idx, current_out, storage_key):
-        """
-        Split a multi-object output into per-object output slices and add them into
-        `output_dict_per_obj`. The resulting slices share the same tensor storage.
-        """
-        maskmem_features = current_out["maskmem_features"]
-        assert maskmem_features is None or isinstance(maskmem_features, torch.Tensor)
-
-        maskmem_pos_enc = current_out["maskmem_pos_enc"]
-        assert maskmem_pos_enc is None or isinstance(maskmem_pos_enc, list)
-
-        for obj_idx, obj_output_dict in self.output_dict_per_obj.items():
-            obj_slice = slice(obj_idx, obj_idx + 1)
-            obj_out = {
-                "maskmem_features": None,
-                "maskmem_pos_enc": None,
-                "pred_masks": current_out["pred_masks"][obj_slice],
-                "obj_ptr": current_out["obj_ptr"][obj_slice],
-                "object_score_logits": current_out["object_score_logits"][obj_slice],
-            }
-            if maskmem_features is not None:
-                obj_out["maskmem_features"] = maskmem_features[obj_slice]
-            if maskmem_pos_enc is not None:
-                obj_out["maskmem_pos_enc"] = [x[obj_slice] for x in maskmem_pos_enc]
-            obj_output_dict[storage_key][frame_idx] = obj_out
 
     # Delegate model-specific methods to the underlying model predictor
     def __getattr__(self, name):

@@ -5,34 +5,9 @@ import torch
 import cv2
 import time
 from typing import Optional, Tuple, Dict, Any
-from collections import OrderedDict
-from PIL import Image
 from sam2.build_sam import build_sam2_video_predictor
-from sam2.utils.misc import load_video_frames
-import copy
 from sam2.sam2_top_layer_predictor import SAM2TopLayerPredictor
-def get_image(path, image_size: int):
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Image not found: {path}")
 
-    img_cv2 = cv2.imread(path)
-    # img_cv2 = cv2.cvtColor(img_cv2, cv2.COLOR_BGR2RGB)
-    img_np = cv2.resize(img_cv2, (image_size, image_size))
-    if img_np.dtype == np.uint8:  # np.uint8 is expected for JPEG images
-        img_np = img_np / 255.0
-    
-    # Convert to CHW format using numpy instead of torch
-    img_np = np.transpose(img_np, (2, 0, 1))  # (3, H, W)
-    
-    # Normalize using numpy operations
-    img_mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, np.newaxis, np.newaxis]
-    img_std = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, np.newaxis, np.newaxis]
-    img_np = (img_np - img_mean) / img_std
-    
-    # Convert to torch tensor for compatibility with existing code
-    img = torch.from_numpy(img_np)
-    height, width = img_cv2.shape[1], img_cv2.shape[0]
-    return img, height, width
 
 class SequentialPredictor:
     """
@@ -70,10 +45,13 @@ class SequentialPredictor:
         self.video_height = None
         self.video_width = None
         self.image_size = self.predictor.image_size
+        self.frame_images = {}  # Store frame images for retrieval if needed
         
     def init_with_first_frame(self, first_frame_path: str) -> Dict[str, Any]:
         """
         Initialize the predictor with just the first frame.
+        Note: This method only loads the image to get dimensions.
+        The actual frame processing happens in add_points_to_frame.
         
         Args:
             first_frame_path: Path to the first frame image
@@ -81,67 +59,52 @@ class SequentialPredictor:
         Returns:
             Dictionary containing initialization info
         """
-        img, height, width = get_image(first_frame_path, self.image_size)
-        # Store video dimensions
-        self.video_height = height
-        self.video_width = width
+        # Load image to get dimensions
+        img_cv2 = cv2.imread(first_frame_path)
+        if img_cv2 is None:
+            raise FileNotFoundError(f"Could not read image: {first_frame_path}")
         
-        # Initialize predictor state with just the first frame
-        images = img.unsqueeze(0).to(self.device)  # (1, 3, H, W)
-        self.predictor.initialize_state(
-            images=images,
-            video_height=height,
-            video_width=width,
-            offload_video_to_cpu=False,
-            offload_state_to_cpu=False
-        )
+        # Store video dimensions (original size, not resized)
+        self.video_height, self.video_width = img_cv2.shape[:2]
+        
+        # Store the first frame image for later use
+        self.frame_images[0] = img_cv2.copy()
         
         self.current_frame_idx = 0
         
         return {
-            "video_height": height,
-            "video_width": width,
+            "video_height": self.video_height,
+            "video_width": self.video_width,
             "num_frames": 1,
             "current_frame_idx": 0
         }
     
-    def add_frame(self, frame_path: str) -> int:
+    def load_frame_image(self, frame_path: str) -> np.ndarray:
         """
-        Add a new frame to the sequence.
+        Load a frame image from path.
         
         Args:
-            frame_path: Path to the new frame image
+            frame_path: Path to the frame image
             
         Returns:
-            Frame index of the added frame
+            cv2 image as numpy array (BGR format, uint8)
         """
-        if self.predictor.images is None:
-            raise RuntimeError("Must initialize with first frame before adding more frames")
-            
         if not os.path.exists(frame_path):
             raise FileNotFoundError(f"Frame not found: {frame_path}")
         
-        img, height, width = get_image(frame_path, self.image_size)
+        img_cv2 = cv2.imread(frame_path)
+        if img_cv2 is None:
+            raise ValueError(f"Could not read image: {frame_path}")
         
-        # Add the new frame to the images tensor
-        self.predictor.images = torch.cat([
-            self.predictor.images[:1], 
-            img.unsqueeze(0).to(self.device)
-        ], dim=0)
-        
-        # Update frame count
-        self.predictor.num_frames = 2
-        self.current_frame_idx = self.predictor.num_frames - 1
-        
-        return self.current_frame_idx
+        return img_cv2
     
-    def add_points_to_frame(self, image, obj_id: int, points: np.ndarray, 
+    def add_points_to_frame(self, image: np.ndarray, obj_id: int, points: np.ndarray, 
                            labels: np.ndarray) -> Tuple[int, list, torch.Tensor]:
         """
         Add points to a specific frame for object tracking.
         
         Args:
-            frame_idx: Index of the frame to add points to
+            image: cv2 image as numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
             obj_id: Object ID for tracking
             points: Array of point coordinates
             labels: Array of point labels (1 for positive, 0 for negative)
@@ -149,9 +112,15 @@ class SequentialPredictor:
         Returns:
             Tuple of (frame_idx, obj_ids, mask_logits)
         """
+        # Store video dimensions if not set
+        if self.video_height is None or self.video_width is None:
+            self.video_height, self.video_width = image.shape[:2]
+        
+        # Store the first frame image
+        self.frame_images[0] = image.copy()
         
         # Use the predictor's add_new_points_or_box method
-        return self.predictor.add_new_points_or_box(
+        frame_idx, obj_ids, mask_logits = self.predictor.add_new_points_or_box(
             image=image,
             obj_id=obj_id,
             points=points,
@@ -159,46 +128,40 @@ class SequentialPredictor:
             clear_old_points=True,
             normalize_coords=True
         )
+        
+        return frame_idx, obj_ids, mask_logits
     
-    def propagate_to_next_frame(self, start_frame_idx: Optional[int] = None) -> Dict[int, Dict[int, np.ndarray]]:
+    def propagate_to_next_frame(self, frame_image: np.ndarray) -> Dict[int, Dict[int, np.ndarray]]:
         """
         Propagate tracking to the next frame in the sequence.
         
         Args:
-            start_frame_idx: Frame to start propagation from (defaults to current frame)
+            frame_image: cv2 image as numpy array (H, W, 3) in BGR format with uint8 values [0, 255]
             
         Returns:
-            Dictionary containing segmentation results for each frame
+            Dictionary containing segmentation results for the frame
         """
-        if self.predictor.images is None:
-            raise RuntimeError("Must initialize with first frame before propagation")
-            
-        if start_frame_idx is None:
-            start_frame_idx = self.current_frame_idx
-            
-        # Run propagation for just the next frame
-        video_segments = {}
+        # Check that we have points added first
+        if len(self.predictor.output_dict["cond_frame_outputs"]) == 0:
+            raise RuntimeError("Must add points to first frame before propagation")
         
-        for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
-            start_frame_idx=start_frame_idx,
-            max_frame_num_to_track=1  # Only process one frame at a time
-        ):
-            # out_mask_logits shape is (batch, num_objects, H, W), typically (1, num_objects, H, W)
-            # We need to index into the batch dimension first, then the object dimension
-            if out_mask_logits.dim() == 4:
-                # Shape is (batch, num_objects, H, W)
-                batch_idx = 0
-                video_segments[out_frame_idx] = {
-                    out_obj_id: (out_mask_logits[batch_idx, i] > 0.0).cpu().numpy()
-                    for i, out_obj_id in enumerate(out_obj_ids)
-                }
-            else:
-                # Fallback for other shapes
-                video_segments[out_frame_idx] = {
-                    out_obj_id: (out_mask_logits[i] > 0.0).cpu().numpy()
-                    for i, out_obj_id in enumerate(out_obj_ids)
-                }
-            
+        # Use propagate_frame to process the new frame
+        frame_idx, obj_ids, mask_logits = self.predictor.propagate_frame(frame_image)
+        
+        # Store the frame image for later retrieval
+        self.frame_images[frame_idx] = frame_image.copy()
+        self.current_frame_idx = frame_idx
+        
+        # Process mask_logits - shape is (batch, num_objects, H, W) or (num_objects, H, W)
+        video_segments = {}
+
+        # Shape is (batch, num_objects, H, W)
+        batch_idx = 0
+        video_segments[frame_idx] = {
+            obj_id: (mask_logits[batch_idx, i] > 0.0).cpu().numpy()
+            for i, obj_id in enumerate(obj_ids)
+        }
+        
         return video_segments
     
     def get_current_frame_segmentation(self, frame_idx: int) -> Dict[int, np.ndarray]:
@@ -211,12 +174,6 @@ class SequentialPredictor:
         Returns:
             Dictionary mapping object IDs to segmentation masks
         """
-        if self.predictor.images is None:
-            raise RuntimeError("Must initialize with first frame")
-            
-        if frame_idx >= self.predictor.num_frames:
-            raise ValueError(f"Frame index {frame_idx} exceeds available frames")
-        
         # Check if we have results for this frame
         output_dict = self.predictor.output_dict
         
@@ -229,8 +186,14 @@ class SequentialPredictor:
             if "pred_masks_video_res" in frame_output:
                 obj_ids = self.predictor.obj_ids
                 masks = frame_output["pred_masks_video_res"]
+                # Handle different mask shapes
+                if masks.dim() == 4:  # (batch, num_objects, H, W)
+                    masks = masks[0]  # Remove batch dimension
                 for i, obj_id in enumerate(obj_ids):
-                    frame_results[obj_id] = (masks[i] > 0.0).cpu().numpy()
+                    if masks.dim() == 3:  # (num_objects, H, W)
+                        frame_results[obj_id] = (masks[i] > 0.0).cpu().numpy()
+                    else:
+                        frame_results[obj_id] = (masks > 0.0).cpu().numpy()
         
         # Check non-conditioning frame outputs
         if frame_idx in output_dict["non_cond_frame_outputs"]:
@@ -238,8 +201,14 @@ class SequentialPredictor:
             if "pred_masks_video_res" in frame_output:
                 obj_ids = self.predictor.obj_ids
                 masks = frame_output["pred_masks_video_res"]
+                # Handle different mask shapes
+                if masks.dim() == 4:  # (batch, num_objects, H, W)
+                    masks = masks[0]  # Remove batch dimension
                 for i, obj_id in enumerate(obj_ids):
-                    frame_results[obj_id] = (masks[i] > 0.0).cpu().numpy()
+                    if masks.dim() == 3:  # (num_objects, H, W)
+                        frame_results[obj_id] = (masks[i] > 0.0).cpu().numpy()
+                    else:
+                        frame_results[obj_id] = (masks > 0.0).cpu().numpy()
         
         return frame_results
     
@@ -251,28 +220,12 @@ class SequentialPredictor:
             frame_idx: Index of the frame
             
         Returns:
-            Frame image as numpy array
+            Frame image as numpy array (BGR format, uint8)
         """
-        if self.predictor.images is None:
-            raise RuntimeError("Must initialize with first frame")
-            
-        if frame_idx >= self.predictor.num_frames:
-            raise ValueError(f"Frame index {frame_idx} exceeds available frames")
+        if frame_idx not in self.frame_images:
+            raise ValueError(f"Frame index {frame_idx} not found in stored frames")
         
-        # Get the frame from the images tensor
-        frame_tensor = self.predictor.images[frame_idx]
-        
-        # Convert from tensor to numpy array and denormalize
-        frame_np = frame_tensor.cpu().numpy().transpose(1, 2, 0)
-        
-        # Denormalize (assuming ImageNet normalization)
-        mean = np.array([0.485, 0.456, 0.406])
-        std = np.array([0.229, 0.224, 0.225])
-        frame_np = frame_np * std + mean
-        frame_np = np.clip(frame_np, 0, 1)
-        frame_np = (frame_np * 255).astype(np.uint8)
-        
-        return frame_np
+        return self.frame_images[frame_idx].copy()
     
     def reset(self):
         """Reset the predictor to initial state."""
@@ -375,8 +328,8 @@ def main():
     # Interactive point selection on first frame
     clicks = []
     window_name = "Click to add positive points (ESC to continue)"
-    img_display = cv2.imread(first_frame_path)
-    img_display = cv2.cvtColor(img_display, cv2.COLOR_BGR2RGB)
+    img_display_bgr = cv2.imread(first_frame_path)  # Keep BGR for processing
+    img_display = cv2.cvtColor(img_display_bgr, cv2.COLOR_BGR2RGB)  # RGB for display
     
     def mouse_callback(event, x, y, flags, param):
         if event == cv2.EVENT_LBUTTONDOWN:
@@ -385,13 +338,24 @@ def main():
             points = np.array(clicks, dtype=np.float32)
             labels = np.array([1] * len(clicks), dtype=np.int32)
             
-            # Add points to the first frame
+            # Add points to the first frame (use BGR format)
             frame_idx, obj_ids, mask_logits = predictor.add_points_to_frame(
-                img_display, obj_id=1, points=points, labels=labels
+                img_display_bgr, obj_id=1, points=points, labels=labels
             )
             
             # Show mask result
-            mask = (mask_logits[0] > 0).cpu().numpy().astype(np.uint8)[0]
+            # mask_logits is video_res_masks with shape (batch, num_objects, H, W) or (num_objects, H, W)
+            if mask_logits.dim() == 4:  # (batch, num_objects, H, W)
+                mask = (mask_logits[0, 0] > 0).cpu().numpy().astype(np.uint8)
+            elif mask_logits.dim() == 3:  # (num_objects, H, W)
+                mask = (mask_logits[0] > 0).cpu().numpy().astype(np.uint8)
+            else:
+                mask = (mask_logits > 0).cpu().numpy().astype(np.uint8)
+            
+            # Resize mask to match display image if needed
+            if mask.shape[:2] != img_display.shape[:2]:
+                mask = cv2.resize(mask, (img_display.shape[1], img_display.shape[0]), interpolation=cv2.INTER_NEAREST)
+            
             mask_color = np.zeros_like(img_display)
             mask_color[:, :, 1] = 255  # green mask
             mask_overlay = cv2.addWeighted(img_display, 0.7, mask_color * mask[..., None], 0.3, 0)
@@ -424,15 +388,18 @@ def main():
         frame_path = os.path.join(args.video_dir, frame_names[i])
         print(f"Processing frame {i}: {frame_names[i]}")
         
-        # Add the new frame
-        frame_idx = predictor.add_frame(frame_path)
+        # Load the frame image
+        frame_image = predictor.load_frame_image(frame_path)
         start_time = time.time()
         
         # Propagate tracking to the new frame
-        video_segments = predictor.propagate_to_next_frame(start_frame_idx=frame_idx - 1)
+        video_segments = predictor.propagate_to_next_frame(frame_image)
+        
+        # Get the frame_idx from the return value
+        frame_idx = list(video_segments.keys())[0] if video_segments else None
         
         # Collect all masks for this frame
-        if frame_idx in video_segments:
+        if frame_idx is not None and frame_idx in video_segments:
             frames += 1
             combined_mask = np.zeros((predictor.video_height, predictor.video_width), dtype=np.uint8)
             print(f"  Found {len(video_segments[frame_idx])} objects in video_segments for frame {frame_idx}")
